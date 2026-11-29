@@ -88,6 +88,31 @@ class Queue(SlotCase):
             self.assertEqual(tickets_ahead(mine), 0)
             self.assertEqual(self.tickets(), [mine.path])
 
+    def test_a_clock_that_steps_back_does_not_let_a_later_waiter_ahead(self):
+        with (
+            take_ticket(self.queue) as first,
+            mock.patch.object(clips.time, "time_ns", return_value=0),
+            take_ticket(self.queue) as later,
+        ):
+            self.assertEqual([tickets_ahead(first), tickets_ahead(later)], [0, 1])
+
+    def test_waiters_joining_at_once_each_see_every_earlier_one(self):
+        ahead: list[int] = []
+        gate = threading.Barrier(8)
+
+        def join():
+            gate.wait()
+            with take_ticket(self.queue) as ticket:
+                ahead.append(tickets_ahead(ticket))
+                until(lambda: len(ahead) == 8)
+
+        threads = [threading.Thread(target=join, daemon=True) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(sorted(ahead), list(range(8)))
+
     def test_a_ticket_leaves_the_queue_on_exit_and_on_an_exception(self):
         with take_ticket(self.queue):
             self.assertEqual(len(self.tickets()), 1)
@@ -134,6 +159,7 @@ class Slot(SlotCase):
             until(lambda: "waiting for SAM, 1 ahead" in self.out.getvalue())
             time.sleep(0.1)
             self.assertEqual(self.order, [])
+            self.assertNotIn("held by", self.out.getvalue())
         newcomer.join(10)
         self.assertEqual(self.order, ["newcomer"])
 

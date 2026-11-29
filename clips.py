@@ -345,7 +345,7 @@ def try_flock(file: IO) -> bool:
 
 @dataclass(frozen=True, order=True)
 class Ticket:
-    """A waiter's place in line: an empty file named by arrival time and pid, so tickets sort by arrival."""
+    """A waiter's place in line: an empty file named by its number in line and pid, so tickets sort by arrival."""
 
     path: Path
 
@@ -361,14 +361,27 @@ class Ticket:
 
 @contextmanager
 def take_ticket(queue: Path):
-    """Join the back of the queue folder and yield the Ticket, which leaves the queue on exit."""
+    """Join the back of the queue folder and yield the Ticket, which leaves the queue on exit.
+
+    Waiters join one at a time, under a flock on a file beside the folder, and each takes the number after the
+    highest ticket there. So a ticket is in the folder before any later one is numbered, and no later waiter can
+    miss it or sort ahead of it. The clock would not do: it can step back and hand a later waiter an earlier name.
+    """
     queue.mkdir(parents=True, exist_ok=True)
-    ticket = Ticket(queue / f"{time.time_ns():020d}-{os.getpid()}")
-    tmp = queue / f".tmp-{ticket.path.name}"
-    with tmp.open("x") as f:
-        # Locked before it gets its name, so no one finds it unlocked and takes its waiter for dead.
-        fcntl.flock(f, fcntl.LOCK_EX)
-        tmp.rename(ticket.path)
+    with queue.with_name(f"{queue.name}.join").open("w") as joining:
+        fcntl.flock(joining, fcntl.LOCK_EX)
+        last = max((int(path.name.split("-")[0]) for path in queue.glob("[0-9]*")), default=0)
+        ticket = Ticket(queue / f"{last + 1:020d}-{os.getpid()}")
+        tmp = queue / f".tmp-{ticket.path.name}"
+        f = tmp.open("w")
+        try:
+            # Locked before it gets its name, so no one finds it unlocked and takes its waiter for dead.
+            fcntl.flock(f, fcntl.LOCK_EX)
+            tmp.rename(ticket.path)
+        except BaseException:
+            f.close()
+            raise
+    with f:
         try:
             yield ticket
         finally:
@@ -396,8 +409,8 @@ def sam_slot(clip: Clip, command: str, log: Path | None = None):
     A flock lasts until every process sharing its fd exits, so a killed build never leaves a stale lock. Pass the fd
     to the SAM worker, so a killed build whose worker lives on still holds the slot. The wait is first come, first
     served: each call joins the back of SAM_QUEUE, and only the front waiter tries the lock. While it waits, it
-    reports its place in line and who holds the slot every WAIT_REPORT seconds. Once it holds the slot, it leaves the
-    queue and records itself for the next waiter.
+    reports its place in line every WAIT_REPORT seconds, and at the front who holds the slot. Once it holds the
+    slot, it leaves the queue and records itself for the next waiter.
     """
     SAM_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with SAM_LOCK.open("w") as lock:
@@ -405,7 +418,9 @@ def sam_slot(clip: Clip, command: str, log: Path | None = None):
             reported = float("-inf")
             while (ahead := tickets_ahead(ticket)) or not try_flock(lock):
                 if time.monotonic() - reported >= WAIT_REPORT:
-                    print(f"  waiting for SAM, {ahead} ahead, held by {sam_holder()}", flush=True)
+                    # Only the front waiter has tried the lock, so only it knows the slot is held.
+                    held = "" if ahead else f", held by {sam_holder()}"
+                    print(f"  waiting for SAM, {ahead} ahead{held}", flush=True)
                     reported = time.monotonic()
                 time.sleep(1)
         record = {"clip": clip.id, "command": command, "pid": os.getpid(), "started": time.time(), "log": log}

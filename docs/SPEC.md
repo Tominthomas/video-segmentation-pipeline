@@ -80,11 +80,13 @@ Nothing beats bfloat16. Float16 and the faster MLX variant land inside its range
 
 Tracking, matting, the detail pass, `preview` and `window` each take the machine's one SAM slot, a flock on `~/.local/state/bagwork/sam.lock`. The step's worker inherits the lock's fd, so a killed build whose worker lives on still holds the slot. `sam-holder.json` beside it records who holds it.
 
-The slot is first come, first served. Each waiter puts a ticket in `sam-queue/`, an empty file named by its arrival time and pid, and tries the lock only when no live waiter's ticket is older. The ticket goes away when its waiter gets the slot, fails or is interrupted. A waiter holds a flock on its own ticket, and the kernel drops that flock when the waiter dies. Any waiter behind a ticket with no flock removes it, so a killed waiter never blocks the line. The pid in the name is only for people reading the folder: the machine reuses pids, so a live pid does not prove the waiter is alive.
+The slot is first come, first served. Each waiter puts a ticket in `sam-queue/`, an empty file named by its number in line and pid, and tries the lock only when no live waiter's ticket is older. Waiters join one at a time under a flock on `sam-queue.join`, and each takes the number after the highest ticket in the folder, so the order does not depend on the clock. The ticket goes away when its waiter gets the slot, fails or is interrupted. A waiter holds a flock on its own ticket, and the kernel drops that flock when the waiter dies. Any waiter behind a ticket with no flock removes it, so a killed waiter never blocks the line. The pid in the name is only for people reading the folder: the machine reuses pids, so a live pid does not prove the waiter is alive.
 
 Each step queues on its own and goes to the back of the line. `track.py` runs all of a clip's groups in one hold, so a build queues at most twice, once to track and once for the matte or detail pass. A long build therefore lets the others run before its second pass.
 
-While it waits, a step prints its place in line and the holder's progress every 30 seconds, such as `waiting for SAM, 2 ahead, held by ...`. The count leaves the holder out. Once it holds the slot, it waits until `BAGWORK_MIN_FREE` percent of memory is free.
+While it waits, a step prints its place in line every 30 seconds, such as `waiting for SAM, 2 ahead`. The count leaves the holder out. The waiter at the front also prints who holds the slot and its progress, such as `waiting for SAM, 0 ahead, held by ...`. Waiters further back have not tried the lock, so they make no claim about it.
+
+A job started from older code takes no ticket and can still take a free slot ahead of the line, so the order holds only once every running job has this queue. Once it holds the slot, it waits until `BAGWORK_MIN_FREE` percent of memory is free.
 
 ### Window
 
