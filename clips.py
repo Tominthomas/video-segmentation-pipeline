@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 ROOT = Path(__file__).resolve().parent
 SAMPLE_MANIFEST = ROOT / "fixtures" / "clips.json"
@@ -100,6 +100,8 @@ SHAPES = ("auto", "detail", "matte", "sam")
 SAM_LOCK = Path.home() / ".local" / "state" / "bagwork" / "sam.lock"
 # Waiters open the lock with "w", which truncates it, so the holder says who it is in a file of its own.
 SAM_HOLDER = SAM_LOCK.with_name("sam-holder.json")
+# One Ticket per waiter, so the slot goes to whoever has waited longest (docs/SPEC.md#the-sam-slot).
+SAM_QUEUE = SAM_LOCK.with_name("sam-queue")
 WAIT_REPORT = 30
 MIN_FREE = int(os.environ.get("BAGWORK_MIN_FREE", "30"))
 
@@ -332,24 +334,99 @@ def sam_holder() -> str:
     return f"{holder['clip']} {holder['command']} ({pid}) for {minutes}m{seconds:02d}s{progress}"
 
 
+def try_flock(file: IO) -> bool:
+    """Take the file's exclusive flock if no other open of it holds one, and say whether it did."""
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+@dataclass(frozen=True, order=True)
+class Ticket:
+    """A waiter's place in line: an empty file named by its number in line and pid, so tickets sort by arrival."""
+
+    path: Path
+
+    def waiting(self) -> bool:
+        """Whether its waiter is alive and still in line. The waiter holds a flock on its ticket, which ends with it.
+        The pid would not tell: once reused, a killed waiter's pid would keep its ticket alive and block the line."""
+        try:
+            with self.path.open() as f:
+                return not try_flock(f)
+        except FileNotFoundError:
+            return False
+
+
+@contextmanager
+def take_ticket(queue: Path):
+    """Join the back of the queue folder and yield the Ticket, which leaves the queue on exit.
+
+    Waiters join one at a time, under a flock on a file beside the folder, and each takes the number after the
+    highest ticket there. So a ticket is in the folder before any later one is numbered, and no later waiter can
+    miss it or sort ahead of it. The clock would not do: it can step back and hand a later waiter an earlier name.
+    Joining takes a moment, so a wait here means a joiner is suspended, and it is reported every WAIT_REPORT seconds.
+    """
+    queue.mkdir(parents=True, exist_ok=True)
+    with queue.with_name(f"{queue.name}.join").open("w") as joining:
+        reported = time.monotonic()
+        while not try_flock(joining):
+            if time.monotonic() - reported >= WAIT_REPORT:
+                print(f"  waiting to join the SAM queue: a job holds {joining.name} and may be suspended", flush=True)
+                reported = time.monotonic()
+            time.sleep(0.05)
+        last = max((int(path.name.split("-")[0]) for path in queue.glob("[0-9]*")), default=0)
+        ticket = Ticket(queue / f"{last + 1:020d}-{os.getpid()}")
+        tmp = queue / f".tmp-{ticket.path.name}"
+        f = tmp.open("w")
+        try:
+            # Locked before it gets its name, so no one finds it unlocked and takes its waiter for dead.
+            fcntl.flock(f, fcntl.LOCK_EX)
+            tmp.rename(ticket.path)
+        except BaseException:
+            f.close()
+            raise
+    with f:
+        try:
+            yield ticket
+        finally:
+            ticket.path.unlink(missing_ok=True)
+
+
+def tickets_ahead(ticket: Ticket) -> int:
+    """How many waiters joined the ticket's queue before it, removing the tickets of any that died."""
+    ahead = 0
+    for other in sorted(Ticket(path) for path in ticket.path.parent.glob("[0-9]*")):
+        if other >= ticket:
+            break
+        if other.waiting():
+            ahead += 1
+        else:
+            other.path.unlink(missing_ok=True)
+    return ahead
+
+
 @contextmanager
 def sam_slot(clip: Clip, command: str, log: Path | None = None):
-    """Hold the machine's one SAM slot and yield its fd: wait for any other SAM job, then for MIN_FREE percent free.
+    """Hold the machine's one SAM slot and yield its fd: wait for any other SAM job and for every job that
+    queued earlier, then for MIN_FREE percent free.
 
     A flock lasts until every process sharing its fd exits, so a killed build never leaves a stale lock. Pass the fd
-    to the SAM worker, so a killed build whose worker lives on still holds the slot. While it waits, it reports
-    who holds the slot every WAIT_REPORT seconds. Once it holds the slot, it records itself for the next waiter.
+    to the SAM worker, so a killed build whose worker lives on still holds the slot. The wait is first come, first
+    served: each call joins the back of SAM_QUEUE, and only the front waiter tries the lock. While it waits, it
+    reports its place in line every WAIT_REPORT seconds, and at the front who holds the slot. Once it holds the
+    slot, it leaves the queue and records itself for the next waiter.
     """
     SAM_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with SAM_LOCK.open("w") as lock:
-        reported = float("-inf")
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
+        with take_ticket(SAM_QUEUE) as ticket:
+            reported = float("-inf")
+            while (ahead := tickets_ahead(ticket)) or not try_flock(lock):
                 if time.monotonic() - reported >= WAIT_REPORT:
-                    print(f"  waiting for SAM, held by {sam_holder()}", flush=True)
+                    # Only the front waiter has tried the lock, so only it knows the slot is held.
+                    held = "" if ahead else f", held by {sam_holder()}"
+                    print(f"  waiting for SAM, {ahead} ahead{held}", flush=True)
                     reported = time.monotonic()
                 time.sleep(1)
         record = {"clip": clip.id, "command": command, "pid": os.getpid(), "started": time.time(), "log": log}

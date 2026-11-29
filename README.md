@@ -56,7 +56,7 @@ The pipeline runs on a Mac with Apple Silicon, where SAM uses the Apple GPU. On 
 
 3. Optionally, install matting. [docs/SPEC.md](docs/SPEC.md#matting) has the steps. MatAnyone 2 allows non-commercial use only. Without it, a clip that would use the matte draws SAM's shape, and the build says why.
 
-SAM 2.1 large needs about 10 GB of free memory. It peaked at 7.8 to 10.0 GB on four test clips. `clips.py` runs one SAM job at a time and waits until 30% of memory is free. Set `BAGWORK_MIN_FREE` to change that percentage.
+SAM 2.1 large needs about 10 GB of free memory. It peaked at 7.8 to 10.0 GB on four test clips. `clips.py` runs one SAM job at a time, [first come, first served](docs/SPEC.md#the-sam-slot), and waits until 30% of memory is free. Set `BAGWORK_MIN_FREE` to change that percentage.
 
 ## Build the sample clips
 
