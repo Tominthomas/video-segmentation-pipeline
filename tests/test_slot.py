@@ -96,22 +96,46 @@ class Queue(SlotCase):
         ):
             self.assertEqual([tickets_ahead(first), tickets_ahead(later)], [0, 1])
 
-    def test_waiters_joining_at_once_each_see_every_earlier_one(self):
-        ahead: list[int] = []
-        gate = threading.Barrier(8)
+    def test_a_waiter_cannot_join_while_an_earlier_one_is_still_joining(self):
+        renaming, renamed = threading.Event(), threading.Event()
+        ahead: dict[str, int] = {}
+        real_rename = Path.rename
 
-        def join():
-            gate.wait()
+        def slow_rename(path: Path, target: Path) -> Path:
+            renaming.set()
+            renamed.wait(10)
+            return real_rename(path, target)
+
+        def join(name: str):
             with take_ticket(self.queue) as ticket:
-                ahead.append(tickets_ahead(ticket))
-                until(lambda: len(ahead) == 8)
+                ahead[name] = tickets_ahead(ticket)
+                until(lambda: len(ahead) == 2)
 
-        threads = [threading.Thread(target=join, daemon=True) for _ in range(8)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
+        with mock.patch.object(Path, "rename", slow_rename):
+            earlier = threading.Thread(target=join, args=("earlier",), daemon=True)
+            earlier.start()
+            renaming.wait(10)
+        later = threading.Thread(target=join, args=("later",), daemon=True)
+        later.start()
+        time.sleep(0.2)
+        self.assertEqual(ahead, {})
+        renamed.set()
+        for thread in (earlier, later):
             thread.join(10)
-        self.assertEqual(sorted(ahead), list(range(8)))
+        self.assertEqual(ahead, {"earlier": 0, "later": 1})
+
+    def test_a_blocked_join_says_so(self):
+        with (
+            (self.state / "sam-queue.join").open("w") as joining,
+            mock.patch.object(clips, "WAIT_REPORT", 0),
+            mock.patch.object(clips.time, "sleep", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            clips.fcntl.flock(joining, clips.fcntl.LOCK_EX)
+            with take_ticket(self.queue):
+                self.fail("joined while another job held the join lock")
+        self.assertIn("waiting to join the SAM queue", self.out.getvalue())
+        self.assertEqual(self.tickets(), [])
 
     def test_a_ticket_leaves_the_queue_on_exit_and_on_an_exception(self):
         with take_ticket(self.queue):

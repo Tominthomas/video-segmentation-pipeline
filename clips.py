@@ -366,10 +366,16 @@ def take_ticket(queue: Path):
     Waiters join one at a time, under a flock on a file beside the folder, and each takes the number after the
     highest ticket there. So a ticket is in the folder before any later one is numbered, and no later waiter can
     miss it or sort ahead of it. The clock would not do: it can step back and hand a later waiter an earlier name.
+    Joining takes a moment, so a wait here means a joiner is suspended, and it is reported every WAIT_REPORT seconds.
     """
     queue.mkdir(parents=True, exist_ok=True)
     with queue.with_name(f"{queue.name}.join").open("w") as joining:
-        fcntl.flock(joining, fcntl.LOCK_EX)
+        reported = time.monotonic()
+        while not try_flock(joining):
+            if time.monotonic() - reported >= WAIT_REPORT:
+                print(f"  waiting to join the SAM queue: a job holds {joining.name} and may be suspended", flush=True)
+                reported = time.monotonic()
+            time.sleep(0.05)
         last = max((int(path.name.split("-")[0]) for path in queue.glob("[0-9]*")), default=0)
         ticket = Ticket(queue / f"{last + 1:020d}-{os.getpid()}")
         tmp = queue / f".tmp-{ticket.path.name}"
