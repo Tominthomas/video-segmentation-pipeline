@@ -76,6 +76,16 @@ A second benchmark the same day asked whether another number format or Apple's M
 
 Nothing beats bfloat16. Float16 and the faster MLX variant land inside its range of times, and float32 takes twice as long. MLX also moves his edge about as far as SAM 2.1 tiny does. Part of that comes from the port resizing frames with a different filter, not from the arithmetic. No license was found for the MLX port's code. Tracking stays on PyTorch in bfloat16.
 
+### The SAM slot
+
+Tracking, matting, the detail pass, `preview` and `window` each take the machine's one SAM slot, a flock on `~/.local/state/bagwork/sam.lock`. The step's worker inherits the lock's fd, so a killed build whose worker lives on still holds the slot. `sam-holder.json` beside it records who holds it.
+
+The slot is first come, first served. Each waiter puts a ticket in `sam-queue/`, an empty file named by its arrival time and pid, and tries the lock only when no live waiter's ticket is older. The ticket goes away when its waiter gets the slot, fails or is interrupted. A waiter holds a flock on its own ticket, and the kernel drops that flock when the waiter dies. Any waiter behind a ticket with no flock removes it, so a killed waiter never blocks the line. The pid in the name is only for people reading the folder: the machine reuses pids, so a live pid does not prove the waiter is alive.
+
+Each step queues on its own and goes to the back of the line. `track.py` runs all of a clip's groups in one hold, so a build queues at most twice, once to track and once for the matte or detail pass. A long build therefore lets the others run before its second pass.
+
+While it waits, a step prints its place in line and the holder's progress every 30 seconds, such as `waiting for SAM, 2 ahead, held by ...`. The count leaves the holder out. Once it holds the slot, it waits until `BAGWORK_MIN_FREE` percent of memory is free.
+
 ### Window
 
 A refine changes its object's cache key, so `build` tracks that object again over the whole clip. `clips.py window` checks a refine first. It tracks the chosen objects over the frames from the first to the last given, and writes `window.png`: the listed frames plus every prompted frame in that span, each with the masks tinted and the prompts drawn. It writes no masks.

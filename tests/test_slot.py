@@ -1,0 +1,167 @@
+import contextlib
+import io
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import clips  # noqa: E402
+from clips import sam_slot, take_ticket, tickets_ahead  # noqa: E402
+
+CLIP = clips.Clip(id="sample", player="p", title="t", url="u")
+QUEUE_AND_HANG = """
+import sys, time
+from pathlib import Path
+from clips import take_ticket
+with take_ticket(Path(sys.argv[1])):
+    print("queued", flush=True)
+    time.sleep(60)
+"""
+
+
+def until(condition) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        if time.monotonic() > deadline:
+            raise TimeoutError
+        time.sleep(0.01)
+
+
+class SlotCase(unittest.TestCase):
+    """Points the slot at a temp folder, so no test touches the machine's real lock, holder record or queue."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        self.queue = self.state / "sam-queue"
+        patch = mock.patch.multiple(
+            clips,
+            SAM_LOCK=self.state / "sam.lock",
+            SAM_HOLDER=self.state / "sam-holder.json",
+            SAM_QUEUE=self.queue,
+            free_memory=lambda: 100,
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.out = io.StringIO()
+        redirect = contextlib.redirect_stdout(self.out)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+
+    def tickets(self) -> list[Path]:
+        return list(self.queue.glob("*"))
+
+
+class Queue(SlotCase):
+    def test_the_oldest_live_ticket_goes_first(self):
+        with take_ticket(self.queue) as first, take_ticket(self.queue) as second, take_ticket(self.queue) as third:
+            self.assertEqual([tickets_ahead(t) for t in (third, first, second)], [2, 0, 1])
+
+    def test_a_killed_waiters_ticket_is_skipped_and_removed(self):
+        with subprocess.Popen(
+            [sys.executable, "-c", QUEUE_AND_HANG, str(self.queue)], cwd=ROOT, stdout=subprocess.PIPE, text=True
+        ) as waiter:
+            assert waiter.stdout
+            self.addCleanup(waiter.kill)
+            self.assertEqual(waiter.stdout.readline(), "queued\n")
+            with take_ticket(self.queue) as mine:
+                self.assertEqual(tickets_ahead(mine), 1)
+                waiter.send_signal(signal.SIGKILL)
+                waiter.wait()
+                self.assertEqual(tickets_ahead(mine), 0)
+                self.assertEqual(self.tickets(), [mine.path])
+
+    def test_a_dead_ticket_whose_pid_was_reused_does_not_block_the_line(self):
+        self.queue.mkdir()
+        (self.queue / f"{1:020d}-{os.getpid()}").touch()
+        with take_ticket(self.queue) as mine:
+            self.assertEqual(tickets_ahead(mine), 0)
+            self.assertEqual(self.tickets(), [mine.path])
+
+    def test_a_ticket_leaves_the_queue_on_exit_and_on_an_exception(self):
+        with take_ticket(self.queue):
+            self.assertEqual(len(self.tickets()), 1)
+        self.assertEqual(self.tickets(), [])
+        with self.assertRaises(KeyboardInterrupt), take_ticket(self.queue):
+            raise KeyboardInterrupt
+        self.assertEqual(self.tickets(), [])
+
+
+class Slot(SlotCase):
+    def setUp(self):
+        super().setUp()
+        self.order: list[str] = []
+        real_sleep = time.sleep
+        patch = mock.patch.object(clips.time, "sleep", lambda seconds: real_sleep(min(seconds, 0.02)))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def waiter(self, name: str) -> threading.Thread:
+        """Start a thread that waits for the slot, notes its name once it holds it, and return once it is in line."""
+
+        def wait():
+            with sam_slot(CLIP, name):
+                self.order.append(name)
+
+        queued = len(self.tickets())
+        thread = threading.Thread(target=wait, daemon=True)
+        thread.start()
+        until(lambda: len(self.tickets()) > queued)
+        return thread
+
+    def test_waiters_get_the_slot_in_the_order_they_came(self):
+        names = [f"job {i}" for i in range(4)]
+        with sam_slot(CLIP, "holder"):
+            threads = [self.waiter(name) for name in names]
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(self.order, names)
+        self.assertEqual(self.tickets(), [])
+
+    def test_a_free_slot_is_left_to_an_older_waiter(self):
+        with take_ticket(self.queue):
+            newcomer = self.waiter("newcomer")
+            until(lambda: "waiting for SAM, 1 ahead" in self.out.getvalue())
+            time.sleep(0.1)
+            self.assertEqual(self.order, [])
+        newcomer.join(10)
+        self.assertEqual(self.order, ["newcomer"])
+
+    def test_the_holder_is_out_of_line(self):
+        with sam_slot(CLIP, "holder"):
+            self.assertEqual(self.tickets(), [])
+
+    def test_an_interrupted_wait_leaves_the_queue(self):
+        with (
+            sam_slot(CLIP, "holder"),
+            mock.patch.object(clips.time, "sleep", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+            sam_slot(CLIP, "interrupted"),
+        ):
+            self.fail("got a slot that was held")
+        self.assertEqual(self.tickets(), [])
+        self.assertIn("waiting for SAM, 0 ahead, held by sample holder", self.out.getvalue())
+
+    def test_a_killed_builds_worker_still_holds_the_slot(self):
+        # The worker inherits the fd, as venv_step's does, and outlives the with block, as it outlives a killed build.
+        with sam_slot(CLIP, "killed build") as fd:
+            worker = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE, pass_fds=(fd,))
+        self.addCleanup(worker.wait)
+        self.addCleanup(worker.kill)
+        waiter = self.waiter("next")
+        until(lambda: "waiting for SAM, 0 ahead" in self.out.getvalue())
+        time.sleep(0.1)
+        self.assertEqual(self.order, [])
+        worker.communicate(b"\n")
+        waiter.join(10)
+        self.assertEqual(self.order, ["next"])
