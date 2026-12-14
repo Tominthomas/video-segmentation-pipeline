@@ -35,5 +35,5 @@ max-complexity = 14
 "clips.py" = ["B023"]
 
 [tool.ty.analysis]
-# CI installs only numpy and Pillow. SAM's and MatAnyone 2's stacks are gigabytes, so their imports type as Any there.
-allowed-unresolved-imports = ["torch", "torchvision.**", "sam2.**", "matanyone2.**"]
+# CI installs numpy, Pillow and OpenCV. SAM's and MatAnyone 2's stacks are gigabytes, so their imports type as Any there.
+allowed-unresolved-imports = ["cv2", "torch", "torchvision.**", "sam2.**", "matanyone2.**"]
