@@ -1,6 +1,7 @@
 """Render cached masks as silhouette frames: players white, ball orange, hoop gray, on black.
 
 Run by clips.py with the SAM venv's python:  python silhouette.py <masks.npz> <render.json> <out_dir>
+With --encode first, stream the frames to ffmpeg and write an MP4 in place of out_dir.
 render.json picks the crop. "follow" is "action" (every player and the hoop), "ball", "holder"
 (the player who has the ball; from the release on it widens to keep the shooter, ball and hoop in frame),
 or "full" (the whole frame, pillarboxed in black to 16:9, for portrait sources that no 16:9 crop can hold).
@@ -20,12 +21,15 @@ it hidden: the ball isn't the focus, and the player is. The full track still ste
 
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from subprocess import PIPE, Popen
 from typing import Any, NamedTuple
 
 import numpy as np
 from PIL import Image, ImageFilter
+
+from clips import ENCODE, FPS, HEIGHT
 
 COLORS = {"player": (255, 255, 255), "ball": (255, 122, 26), "hoop": (150, 150, 150)}
 # With a mystery player, each role draws in this order, so he covers a hoop mask that bleeds onto his body
@@ -133,10 +137,21 @@ def runs(frames: np.ndarray) -> list[tuple[int, int]]:
     return list(zip(firsts.tolist(), lasts.tolist(), strict=True))
 
 
-def player_height(kinds: list[str], stats: list, frame_h: int) -> float:
-    """Median player box height over the clip, from each object's shapes(), or a quarter frame without players."""
-    heights = [stats[i][1][:, 3] - stats[i][1][:, 1] for i, kind in enumerate(kinds) if kind == "player"]
+def player_height(heights: list[np.ndarray], frame_h: int) -> float:
+    """Median visible player box height over the clip, or a quarter frame without players."""
     return float(np.nanmedian(np.concatenate(heights))) if heights else frame_h / 4
+
+
+def mask_height(kinds: list[str], masks: np.ndarray) -> float:
+    """At render time only the ball and hoop need centroids. The players need just their first and last rows."""
+    h = masks.shape[2]
+    heights = []
+    for i, kind in enumerate(kinds):
+        if kind == "player":
+            rows = masks[:, i].any(axis=2)
+            tall = h - rows.argmax(axis=1) - rows[:, ::-1].argmax(axis=1)
+            heights.append(np.where(rows.any(axis=1), tall, np.nan))
+    return player_height(heights, h)
 
 
 def on_rim(ball: np.ndarray, hoop: np.ndarray, good: np.ndarray, offset: np.ndarray, height: float) -> np.ndarray:
@@ -199,10 +214,9 @@ def ball_track(kinds: list[str], masks: np.ndarray, keys: list) -> Track:
     ("hold"). Both work relative to the hoop when it is in view throughout, so a camera pan cancels out. With no mask
     or key to go on, every center is NaN.
     """
-    stats = [shapes(masks[:, i]) for i in range(len(kinds))]
-    height = player_height(kinds, stats, masks.shape[2])
-    area, box, center = stats[kinds.index("ball")]
-    hoop = stats[kinds.index("hoop")][2] if "hoop" in kinds else np.full_like(center, np.nan)
+    height = mask_height(kinds, masks)
+    area, box, center = shapes(masks[:, kinds.index("ball")])
+    hoop = shapes(masks[:, kinds.index("hoop")])[2] if "hoop" in kinds else np.full_like(center, np.nan)
     good = (area > 0) & ~np.any([bad for bad, _ in ball_checks(area, box, height).values()], axis=0)
     if "hoop" in kinds:
         good &= ~on_rim(masks[:, kinds.index("ball")], masks[:, kinds.index("hoop")], good, center - hoop, height)
@@ -307,9 +321,10 @@ def boxes_of(masks: np.ndarray) -> list[tuple[int, int, int, int] | None]:
     """Per frame, the box (x0, y0, x1, y1) around every pixel of the given objects, or None when none are visible.
     The box's right and bottom edges are inclusive, on the last pixel."""
     boxes = []
-    for frame in masks.any(axis=1):
-        ys, xs = np.nonzero(frame)
-        boxes.append((xs.min(), ys.min(), xs.max(), ys.max()) if len(xs) else None)
+    for frame in masks:
+        ys = np.flatnonzero(frame.any(axis=(0, 2)))
+        xs = np.flatnonzero(frame.any(axis=(0, 1)))
+        boxes.append((xs[0], ys[0], xs[-1], ys[-1]) if len(xs) else None)
     return boxes
 
 
@@ -412,8 +427,7 @@ def holders(
     pass, and the release is the frame after his last in reach. Without a shooter the release is the rim frame.
     """
     players = [i for i, k in enumerate(kinds) if k == "player"]
-    stats = [shapes(masks[:, i]) if i in players else None for i in range(len(kinds))]
-    reach = HOLD_REACH * player_height(kinds, stats, masks.shape[2])
+    reach = HOLD_REACH * mask_height(kinds, masks)
     seen = track.seen() if track else np.zeros(len(masks), bool)
     ball = boxes_of(masks[:, [i for i, k in enumerate(kinds) if k == "ball"]])
     ball = {f: center(b) for f, (b, s) in enumerate(zip(ball, seen, strict=True)) if b and s}
@@ -505,7 +519,9 @@ def smooth_edges(mask: np.ndarray, size: tuple[int, int], blur: float = EDGE_BLU
     """A 0..1 coverage map of the mask at output size, with smooth anti-aliased edges."""
     if not mask.any():
         return np.zeros((size[1], size[0]), dtype=np.float32)
-    soft = Image.fromarray(mask.astype(np.uint8) * 255).resize(size, Image.Resampling.BILINEAR)
+    soft = Image.fromarray(mask.view(np.uint8) * 255)
+    if soft.size != size:
+        soft = soft.resize(size, Image.Resampling.BILINEAR)
     soft = np.asarray(soft.filter(ImageFilter.GaussianBlur(blur)), dtype=np.float32) / 255
     return np.clip((soft - 0.5) / EDGE_RAMP + 0.5, 0, 1)
 
@@ -554,7 +570,24 @@ def close_gap(him: np.ndarray, ball: np.ndarray, radius: int) -> np.ndarray:
 
 
 def paint(region: np.ndarray, color: tuple[int, int, int], alpha: np.ndarray) -> None:
-    region += (np.asarray(color, dtype=np.float32) - region) * alpha[..., None]
+    if region.ndim == 2:
+        region += (color[0] - region) * alpha
+    else:
+        region += (np.asarray(color, dtype=np.float32) - region) * alpha[..., None]
+
+
+def paint_mask(region: np.ndarray, color: tuple[int, int, int], mask: np.ndarray, blur: float) -> None:
+    """Blur and blend only the part of a native-size layer that can affect the frame."""
+    rows = np.flatnonzero(mask.any(axis=1))
+    if not len(rows):
+        return
+    cols = np.flatnonzero(mask[rows[0] : rows[-1] + 1].any(axis=0))
+    # Pillow approximates the Gaussian with three box blurs. Leave black around the mask for all three.
+    pad = 3 * (int(np.ceil(blur)) + 1)
+    y = slice(max(0, rows[0] - pad), rows[-1] + 1 + pad)
+    x = slice(max(0, cols[0] - pad), cols[-1] + 1 + pad)
+    patch = mask[y, x]
+    paint(region[y, x], color, smooth_edges(patch, patch.shape[::-1], blur))
 
 
 def others_of(kinds: list[str], masks: np.ndarray, mystery: int) -> np.ndarray:
@@ -590,35 +623,42 @@ def load_shape(render: dict) -> Shape | None:
     return None
 
 
-def main() -> None:
-    masks_path, render_path, out_dir = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-    kinds, masks = load(masks_path)
-    render = json.loads(render_path.read_text())
+def output_size(
+    size: tuple[int, int], frame_width: int, shaped: Shape | None
+) -> tuple[tuple[int, int], tuple[int, int], float]:
+    """Canvas size, picture size inside the black bars, and the scale from crop to output pixels."""
+    # A matted or detail render draws at MATTED_HEIGHT, so his edge keeps the source's detail instead of being drawn
+    # at the crop's size and scaled up. Otherwise frames render at the crop's size.
+    scale = min(MATTED_HEIGHT, shaped.data.source[1]) / size[1] if shaped else 1.0
+    canvas = (round(size[0] * scale) // 2 * 2, round(size[1] * scale)) if shaped else size
+    # Only "full" crops narrower than the output; it renders at native size and centers in the black.
+    native = min(frame_width, size[0])
+    inner = (canvas[0] if native == size[0] else round(native * scale), canvas[1])
+    return canvas, inner, scale
+
+
+def draw_frames(kinds: list[str], masks: np.ndarray, render: dict) -> Iterator[Image.Image]:
+    """Plan the crop over the clip and yield the requested RGB frames. Ball fixes edit masks in place."""
     with np.errstate(divide="ignore", invalid="ignore"):
         track = fill_ball_masks(kinds, masks, render.get("ball_keys", []))
     size, crops = windows(kinds, masks, render, track)
     if track:
         hide_ball(kinds, masks, track)
     shaped = load_shape(render)
-    # A matted or detail render draws at MATTED_HEIGHT, so his edge keeps the source's detail instead of being drawn
-    # at the crop's size and scaled up. Otherwise frames render at the crop's size.
-    scale = min(MATTED_HEIGHT, shaped.data.source[1]) / size[1] if shaped else 1.0
-    canvas = (round(size[0] * scale) // 2 * 2, round(size[1] * scale)) if shaped else size
-    # Only "full" crops narrower than the output; it renders at native size and centers in the black.
-    native = min(masks.shape[3], size[0])
-    inner = (canvas[0] if native == size[0] else round(native * scale), canvas[1])
+    canvas, inner, scale = output_size(size, masks.shape[3], shaped)
     left = (canvas[0] - inner[0]) // 2
-    out_dir.mkdir(parents=True, exist_ok=True)
     first, end = render.get("frames", (0, len(crops)))
     mystery = render.get("mystery", [])
     ball = render.get("ball", "white")
     if ball not in BALLS:
         sys.exit(f'"ball" must be one of {", ".join(BALLS)}, not {ball!r}')
     order = layers(kinds, mystery, BALLS[ball])
+    gray = all(r == g == b for _, (r, g, b) in order)
+    shape = canvas[::-1] if gray else (*canvas[::-1], 3)
     edge = render.get("ball_edge", 0) * canvas[1] / 720 if mystery else 0
     gap = round(shaped.ball_gap * canvas[1] / 720) if shaped else 0
     for frame, (x, y, cw, ch) in enumerate(crops[first:end], start=first):
-        image = np.zeros((canvas[1], canvas[0], 3), dtype=np.float32)
+        image = np.zeros(shape, dtype=np.float32)
         region = image[:, left : left + inner[0]]
         him = None
         for i, color in order:
@@ -627,7 +667,13 @@ def main() -> None:
                 others = others_of(kinds, masks[frame], i)
                 alpha = shaped.layer(frame, masks[frame, i], others, (x, y, x + cw, y + ch), inner)
             if alpha is None:
-                alpha = smooth_edges(masks[frame, i, y : y + ch, x : x + cw], inner, EDGE_BLUR * scale)
+                mask = masks[frame, i, y : y + ch, x : x + cw]
+                # Resizing needs the original sampling grid. The gap and edge need both full coverage maps.
+                joint = (gap or edge) and (i in mystery or kinds[i] == "ball")
+                if mask.shape == inner[::-1] and not joint:
+                    paint_mask(region, color, mask, EDGE_BLUR * scale)
+                    continue
+                alpha = smooth_edges(mask, inner, EDGE_BLUR * scale)
             if i in mystery:
                 him = alpha
             elif kinds[i] == "ball" and him is not None:
@@ -639,7 +685,51 @@ def main() -> None:
                 if edge:
                     paint(region, (0, 0, 0), ball_edge(alpha, him, edge))
             paint(region, color, alpha)
-        Image.fromarray(image.round().astype(np.uint8)).save(out_dir / f"{frame - first:05d}.png")
+        output = Image.fromarray(image.round().astype(np.uint8))
+        yield output.convert("RGB") if gray else output
+
+
+def encode(frames: Iterator[Image.Image], out: Path) -> None:
+    """Pipe lossless RGB straight to ffmpeg. Each PPM carries its size, which depends on the crop."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "image2pipe",
+        "-c:v",
+        "ppm",
+        "-framerate",
+        str(FPS),
+        "-i",
+        "pipe:0",
+        "-vf",
+        f"scale=-2:{HEIGHT}",
+        *ENCODE,
+        "-an",
+        "-f",
+        "mp4",
+        str(out),
+    ]
+    with Popen(cmd, stdin=PIPE) as encoder:
+        assert encoder.stdin is not None
+        for image in frames:
+            image.save(encoder.stdin, format="PPM")
+    if encoder.returncode:
+        sys.exit(f"ffmpeg failed to encode {out}")
+
+
+def main() -> None:
+    video = sys.argv[1] == "--encode"
+    masks, render, out = map(Path, sys.argv[2:] if video else sys.argv[1:])
+    frames = draw_frames(*load(masks), json.loads(render.read_text()))
+    if video:
+        encode(frames, out)
+    else:
+        out.mkdir(parents=True, exist_ok=True)
+        for i, image in enumerate(frames):
+            image.save(out / f"{i:05d}.png")
 
 
 if __name__ == "__main__":
