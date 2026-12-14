@@ -34,7 +34,10 @@ A manifest is a JSON array of clip entries. `clips.py` reads it with `--manifest
 | `motion_repairs` | array of ints | `[]` | [Repair](SPEC.md#motion-repair) isolated gaps in one mystery player's silhouette, for example `[77, 84, 192]`. Use clip frame numbers even after trimming. Each repaired frame must be in the render, with the player visible one frame before and after it in the source clip. Duplicate and consecutive frames are refused. |
 | `ball` | string | `"white"` | With a mystery player, the ball draws in his white. `"orange"` keeps it orange. |
 | `ball_edge` | number | 0 | A dark edge this many pixels wide, at 720 tall, where the ball overlaps the mystery player. |
-| `ball_keys` | array of `[frame, x, y]` | `[]` | Ball positions placed by hand where SAM loses it. `clips.py crops` reads them off a gridded zoom. |
+| `ball_keys` | array of `[frame, x, y]` | `[]` | Ball centers that override tracking. Place them with [the editor](../README.md#correct-the-ball) or use the grid from `clips.py crops`. Older offscreen keys still work. |
+| `ball_hidden` | array of `[first, last]` | `[]` | Hide the ball even on keyed frames. Both ends count. Use clip frame numbers before trimming. |
+| `ball_adaptive` | boolean | `false` | Size replacement discs from nearby ball masks. |
+| `ball_occlusion` | boolean | `false` | Hide an inferred disc when tracked players cover at least 80% of it. |
 
 ## Object
 

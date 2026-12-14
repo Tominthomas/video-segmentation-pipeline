@@ -116,6 +116,16 @@ Only motion repair needs OpenCV. Install it once in the shared SAM venv with thi
 
 The [editor](docs/SPEC.md#checking-corrections) previews the SAM mask. A detail pass, matte, or motion repair can change the final silhouette. If another writer changes the manifest, restart the editor and preview the correction again.
 
+### Correct the ball
+
+Run `python3 clips.py review --edit --manifest FILE <id>` and choose **Ball**. The tab needs one mystery player and one tracked ball. If you've saved a player correction, restart the command to rebuild the masks first.
+
+- Pause and click the ball's center on the source overlay to place it on that frame. Placing it inside a hidden range reveals just that frame.
+- Drag along the strip to hide the ball through a stretch of frames. Fine-tune **From** and **Through** to include both ends. **Reset range** removes placements and hides in the selection. **Clear** discards the unsaved edit.
+- Try **Adaptive size** when the ball changes size during a shot. **Hide behind players** can hide an estimated ball that overlaps a player. Both settings apply to the whole clip and start off.
+
+Click **Preview clip** and play the silhouette to check the motion. The preview uses cached masks. The source overlay still shows the last build. Click **Save correction** to update the manifest, then rerun `review` to rebuild before approval.
+
 ## Find your way around
 
 | File | Job |

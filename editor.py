@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 from pathlib import Path
 
 
@@ -88,6 +89,63 @@ class Correction:
             raise ValueError("One point cannot be both Keep and Avoid.")
 
 
+def manual_hides(track: dict) -> set[int]:
+    return {f for a, b in track.get("ball_hidden", []) for f in range(a, b + 1)}
+
+
+def hidden_ranges(frames: set[int]) -> list[list[int]]:
+    ranges = []
+    for _, group in groupby(enumerate(sorted(frames)), key=lambda item: item[1] - item[0]):
+        run = [f for _, f in group]
+        ranges.append([run[0], run[-1]])
+    return ranges
+
+
+@dataclass(frozen=True)
+class BallEdit:
+    action: str
+    frames: range
+    point: tuple[int, int] | None
+    adaptive: bool
+    occlusion: bool
+
+    @classmethod
+    def parse(cls, body: dict, frames: range, size: tuple[int, int]) -> BallEdit:
+        action = body.get("action")
+        if action not in ("place", "hide", "reset", "settings"):
+            raise ValueError("Unknown ball action.")
+        adaptive, occlusion = body.get("adaptive"), body.get("occlusion")
+        if type(adaptive) is not bool or type(occlusion) is not bool:
+            raise ValueError("Choose ball size and occlusion settings.")
+        first = body.get("frame")
+        last = body.get("last") if action in ("hide", "reset") else first
+        if type(first) is not int or type(last) is not int or not frames.start <= first <= last < frames.stop:
+            raise ValueError("Choose a frame or range in the review.")
+        point = None
+        if action == "place":
+            x, y = body.get("x"), body.get("y")
+            if type(x) is not int or type(y) is not int or not (0 <= x < size[0] and 0 <= y < size[1]):
+                raise ValueError("Click the ball inside the source frame.")
+            point = x, y
+        return cls(action, range(first, last + 1), point, adaptive, occlusion)
+
+    def apply(self, track: dict) -> None:
+        if self.action != "settings":
+            hidden = manual_hides(track)
+            if self.action == "hide":
+                hidden.update(self.frames)
+            else:
+                hidden.difference_update(self.frames)
+                keys = [key for key in track.get("ball_keys", []) if key[0] not in self.frames]
+                if self.point is not None:
+                    keys.append([self.frames.start, *self.point])
+                    keys.sort(key=lambda key: key[0])
+                track["ball_keys"] = keys
+            track["ball_hidden"] = hidden_ranges(hidden)
+        track["ball_adaptive"] = self.adaptive
+        track["ball_occlusion"] = self.occlusion
+
+
 @dataclass
 class Draft:
     entries: list[dict]
@@ -112,23 +170,58 @@ class Target:
 
 
 class Editor:
-    def __init__(self, target: Target, frames: range, size: tuple[int, int], render: Callable[[dict, int], bytes]):
+    def __init__(
+        self,
+        target: Target,
+        frames: range,
+        size: tuple[int, int],
+        render: Callable[[dict, int], bytes],
+        render_ball: Callable[[dict], bytes] | None = None,
+    ):
         self.target = target
         self.original = target.original
         self.frames = frames
         self.size = size
         self.render = render
+        self.render_ball = render_ball
         self.latest_preview: Draft | None = None
         self.lock = threading.Lock()
+
+    def ball_state(self) -> dict | None:
+        track = json.loads(self.original)[self.target.index]["track"]
+        if self.render_ball is None or sum(obj["kind"] == "ball" for obj in track["objects"]) != 1:
+            return None
+        keys = {f: (x, y) for f, x, y in track.get("ball_keys", [])}
+        hidden = manual_hides(track)
+        hidden.update(f for f, (x, y) in keys.items() if x < 0 and y < 0)
+        return {
+            "stale": track["objects"] != json.loads(self.target.original)[self.target.index]["track"]["objects"],
+            "adaptive": track.get("ball_adaptive", False),
+            "occlusion": track.get("ball_occlusion", False),
+            "hidden": hidden_ranges(hidden),
+            "keys": [f for f in keys if f not in hidden],
+        }
 
     def preview(self, body: dict) -> tuple[str, bytes]:
         with self.lock:
             self.latest_preview = None
-            correction = Correction.parse(body, self.frames, self.size)
             entries = json.loads(self.original)
             track = entries[self.target.index]["track"]
-            correction.apply(track, self.target.player)
-            image = self.render(track, correction.frame)
+            if body.get("kind", "player") == "player":
+                correction = Correction.parse(body, self.frames, self.size)
+                correction.apply(track, self.target.player)
+                image = self.render(track, correction.frame)
+            elif body.get("kind") == "ball":
+                state = self.ball_state()
+                if state is None or self.render_ball is None:
+                    raise ValueError("Ball corrections need one tracked ball.")
+                if state["stale"]:
+                    raise Conflict("Rebuild the changed player mask before previewing the ball.")
+                edit = BallEdit.parse(body, self.frames, self.size)
+                edit.apply(track)
+                image = self.render_ball(track)
+            else:
+                raise ValueError("Unknown correction type.")
             self.latest_preview = Draft(entries, secrets.token_urlsafe())
             return self.latest_preview.token, image
 
@@ -186,7 +279,8 @@ def server(editor: Editor, page: bytes) -> tuple[ThreadingHTTPServer, str]:
         def do_GET(self):
             if (self.headers.get("Host"), self.path) != (host, route):
                 return self.send_error(404)
-            return self.reply(200, page, "text/html; charset=utf-8")
+            state = json.dumps(editor.ball_state()).replace("<", "\\u003c").encode()
+            return self.reply(200, page.replace(b"{ballState}", state), "text/html; charset=utf-8")
 
         def do_POST(self):
             if (self.headers.get("Host"), self.headers.get("Origin")) != (host, origin):
@@ -199,10 +293,11 @@ def server(editor: Editor, page: bytes) -> tuple[ThreadingHTTPServer, str]:
                 body = request_body(self)
                 if self.path == route + "save":
                     editor.save(body.get("token", ""))
-                    self.reply(200, b"Saved")
+                    self.reply(200, json.dumps(editor.ball_state()).encode(), "application/json")
                 else:
                     token, image = editor.preview(body)
-                    self.reply(200, image, "image/png", token)
+                    mime = "video/mp4" if body.get("kind") == "ball" else "image/png"
+                    self.reply(200, image, mime, token)
             except Conflict as error:
                 self.reply(409, str(error).encode())
             except (ValueError, RecursionError) as error:

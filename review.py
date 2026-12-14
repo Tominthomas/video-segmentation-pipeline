@@ -83,7 +83,7 @@ def overlay(image: np.ndarray, frame: int, kinds: list[str], masks: np.ndarray, 
         track, show = ball
         x, y = track.xy[frame]
         if not np.isnan(x):
-            r = track.radius + 4
+            r = track.radius[frame] + 4
             color = SOURCE_COLORS[track.source[frame]] if show[frame] else HIDDEN_COLOR
             pen.ellipse((x - r, y - r, x + r, y + r), outline=color, width=3)
     pen.text((12, 8), f"frame {frame}", font=font, fill="white", stroke_width=3, stroke_fill="black")
@@ -268,7 +268,7 @@ def main() -> None:
     # fill_ball_masks rewrites only the ball's masks, so only they are set aside and put back for the overlay.
     raw_ball = masks[:, kinds.index("ball")].copy() if "ball" in kinds else None
     with np.errstate(divide="ignore", invalid="ignore"):
-        track = fill_ball_masks(kinds, masks, render.get("ball_keys", []))
+        track = fill_ball_masks(kinds, masks, render)
     held, release, rim = holders(kinds, masks, track)
     ball = None
     if track is not None:
