@@ -39,7 +39,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import pairwise
+from itertools import pairwise, zip_longest
 from pathlib import Path
 from typing import IO, Any
 
@@ -100,8 +100,8 @@ SHAPES = ("auto", "detail", "matte", "sam")
 SAM_LOCK = Path.home() / ".local" / "state" / "bagwork" / "sam.lock"
 # Waiters open the lock with "w", which truncates it, so the holder says who it is in a file of its own.
 SAM_HOLDER = SAM_LOCK.with_name("sam-holder.json")
-# One Ticket per waiter, so the slot goes to whoever has waited longest (docs/SPEC.md#the-sam-slot).
 SAM_QUEUE = SAM_LOCK.with_name("sam-queue")
+QUICK_LIMIT = 32
 WAIT_REPORT = 30
 MIN_FREE = int(os.environ.get("BAGWORK_MIN_FREE", "30"))
 
@@ -349,8 +349,6 @@ def try_flock(file: IO) -> bool:
 
 @dataclass(frozen=True, order=True)
 class Ticket:
-    """A waiter's place in line: an empty file named by its number in line and pid, so tickets sort by arrival."""
-
     path: Path
 
     def waiting(self) -> bool:
@@ -364,14 +362,7 @@ class Ticket:
 
 
 @contextmanager
-def take_ticket(queue: Path):
-    """Join the back of the queue folder and yield the Ticket, which leaves the queue on exit.
-
-    Waiters join one at a time, under a flock on a file beside the folder, and each takes the number after the
-    highest ticket there. So a ticket is in the folder before any later one is numbered, and no later waiter can
-    miss it or sort ahead of it. The clock would not do: it can step back and hand a later waiter an earlier name.
-    Joining takes a moment, so a wait here means a joiner is suspended, and it is reported every WAIT_REPORT seconds.
-    """
+def queue_lock(queue: Path):
     queue.mkdir(parents=True, exist_ok=True)
     with queue.with_name(f"{queue.name}.join").open("w") as joining:
         reported = time.monotonic()
@@ -380,8 +371,15 @@ def take_ticket(queue: Path):
                 print(f"  waiting to join the SAM queue: a job holds {joining.name} and may be suspended", flush=True)
                 reported = time.monotonic()
             time.sleep(0.05)
+        yield
+
+
+@contextmanager
+def take_ticket(queue: Path, *, quick: bool = False):
+    with queue_lock(queue):
         last = max((int(path.name.split("-")[0]) for path in queue.glob("[0-9]*")), default=0)
-        ticket = Ticket(queue / f"{last + 1:020d}-{os.getpid()}")
+        lane = "quick" if quick else "batch"
+        ticket = Ticket(queue / f"{last + 1:020d}-{os.getpid()}-{lane}")
         tmp = queue / f".tmp-{ticket.path.name}"
         f = tmp.open("w")
         try:
@@ -399,44 +397,53 @@ def take_ticket(queue: Path):
 
 
 def tickets_ahead(ticket: Ticket) -> int:
-    """How many waiters joined the ticket's queue before it, removing the tickets of any that died."""
-    ahead = 0
+    waiting = []
     for other in sorted(Ticket(path) for path in ticket.path.parent.glob("[0-9]*")):
-        if other >= ticket:
-            break
         if other.waiting():
-            ahead += 1
+            waiting.append(other)
         else:
             other.path.unlink(missing_ok=True)
-    return ahead
+    quick = [t for t in waiting if t.path.name.endswith("-quick")]
+    batch = [t for t in waiting if t.path.name.endswith("-batch")]
+    legacy_waiter = len(quick) + len(batch) != len(waiting)
+    if legacy_waiter or not quick or not batch:
+        return waiting.index(ticket)
+    last_quick = SAM_HOLDER.exists() and json.loads(SAM_HOLDER.read_text()).get("quick")
+    lanes = (batch, quick) if last_quick else (quick, batch)
+    order = [t for pair in zip_longest(*lanes) for t in pair if t is not None]
+    return order.index(ticket)
 
 
 @contextmanager
-def sam_slot(clip: Clip, command: str, log: Path | None = None):
-    """Hold the machine's one SAM slot and yield its fd: wait for any other SAM job and for every job that
-    queued earlier, then for MIN_FREE percent free.
-
-    A flock lasts until every process sharing its fd exits, so a killed build never leaves a stale lock. Pass the fd
-    to the SAM worker, so a killed build whose worker lives on still holds the slot. The wait is first come, first
-    served: each call joins the back of SAM_QUEUE, and only the front waiter tries the lock. While it waits, it
-    reports its place in line every WAIT_REPORT seconds, and at the front who holds the slot. Once it holds the
-    slot, it leaves the queue and records itself for the next waiter.
-    """
+def sam_slot(clip: Clip, command: str, log: Path | None = None, *, quick: bool = False):
+    """Pass the yielded fd to the worker so it keeps the slot if we die."""
     SAM_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with SAM_LOCK.open("w") as lock:
-        with take_ticket(SAM_QUEUE) as ticket:
+        with take_ticket(SAM_QUEUE, quick=quick) as ticket:
             reported = float("-inf")
-            while (ahead := tickets_ahead(ticket)) or not try_flock(lock):
+            while True:
+                ahead = tickets_ahead(ticket)
+                if not ahead and try_flock(lock):
+                    ahead = tickets_ahead(ticket)
+                    if not ahead:
+                        break
+                    fcntl.flock(lock, fcntl.LOCK_UN)
                 if time.monotonic() - reported >= WAIT_REPORT:
-                    # Only the front waiter has tried the lock, so only it knows the slot is held.
                     held = "" if ahead else f", held by {sam_holder()}"
                     print(f"  waiting for SAM, {ahead} ahead{held}", flush=True)
                     reported = time.monotonic()
                 time.sleep(1)
-        record = {"clip": clip.id, "command": command, "pid": os.getpid(), "started": time.time(), "log": log}
-        tmp = SAM_HOLDER.with_name(f".tmp-{SAM_HOLDER.name}")
-        tmp.write_text(json.dumps(record, default=str))
-        tmp.replace(SAM_HOLDER)
+            record = {
+                "clip": clip.id,
+                "command": command,
+                "quick": quick,
+                "pid": os.getpid(),
+                "started": time.time(),
+                "log": log,
+            }
+            tmp = SAM_HOLDER.with_name(f".tmp-{SAM_HOLDER.name}")
+            tmp.write_text(json.dumps(record, default=str))
+            tmp.replace(SAM_HOLDER)
         while (free := free_memory()) < MIN_FREE:
             print(f"  waiting for memory: {free}% free, need {MIN_FREE}%", flush=True)
             time.sleep(30)
@@ -1061,7 +1068,8 @@ def preview(clip: Clip) -> None:
     out = art.folder / "preview"
     shutil.rmtree(out, ignore_errors=True)
     spec = {"objects": objects, "compare": comparison(clip, art, video, objects)}
-    with sam_slot(clip, "preview") as slot:
+    prompts = sum(len(obj["prompts"]) for obj in objects)
+    with sam_slot(clip, "preview", quick=prompts <= QUICK_LIMIT) as slot:
         venv_step(clip, TRACK, video, spec, out, flags=("--preview",), slot=slot)
 
 
@@ -1079,14 +1087,18 @@ def window(clip: Clip, frames: list[int], chosen: list[int]) -> None:
         sys.exit(f"{clip.id} has no track prompts to window")
     art, _, video = normalized(clip)
     objects = track_objects(clip.track, art.folder, art.ledger["clip.mp4"])
+    if not frames or not chosen:
+        sys.exit("window needs at least one frame and one object")
     if unknown := [i for i in chosen if not 0 <= i < len(objects)]:
         sys.exit(f"{clip.id} has objects 0 to {len(objects) - 1}, not {', '.join(map(str, unknown))}")
+    selected = sorted(set(chosen))
     spec = {
         "objects": objects,
-        "window": {"objects": sorted(set(chosen)), "frames": frames},
+        "window": {"objects": selected, "frames": frames},
         "compare": comparison(clip, art, video, objects),
     }
-    with sam_slot(clip, "window") as slot:
+    work = (max(frames) - min(frames) + 1) * len(selected)
+    with sam_slot(clip, "window", quick=work <= QUICK_LIMIT) as slot:
         venv_step(clip, TRACK, video, spec, art.folder / "window.png", flags=("--window",), slot=slot)
 
 
