@@ -105,6 +105,17 @@ Only motion repair needs OpenCV. Install it once in the shared SAM venv with thi
 ~/.local/share/bagwork/sam/venv/bin/python -m pip install --no-deps opencv-python-headless==5.0.0.93
 ```
 
+### Correct a mask with clicks
+
+1. Run `python3 clips.py review --edit --manifest FILE <id>` for a clip with one mystery player. Open the local URL the command prints. Keep the terminal open.
+2. Pause on the problem frame. Use the arrows beside **Frame** to check the frames on either side.
+3. Choose **Keep** and click the missing part of the player on the numbered source overlay. Use **Avoid** for pixels that belong to another player or the background. A new prompt needs at least one **Keep** point.
+4. Click **Preview mask**. Click the preview to enlarge it. Check whether the correction removes another part of the player. Use **Undo** or **Clear** to change your marks and preview again.
+5. Click **Save correction** to update the selected manifest. You can correct another frame. The videos still show the last build.
+6. Press Ctrl+C in the terminal. Run `python3 clips.py review --manifest FILE <id>` to rebuild and check the full clip before approval.
+
+The [editor](docs/SPEC.md#checking-corrections) previews the SAM mask. A detail pass, matte, or motion repair can change the final silhouette. If another writer changes the manifest, restart the editor and preview the correction again.
+
 ## Find your way around
 
 | File | Job |
@@ -118,6 +129,7 @@ Only motion repair needs OpenCV. Install it once in the shared SAM venv with thi
 | `corrections.py` | compares a changed player mask with the last build |
 | `qc.py` | flags the frames where a mask looks wrong, and a matte or detail pass that struggled, in `qc.json` |
 | `review.py` | writes `review.html`, an overlay with the QC flags |
+| `editor.py`, `editor.html` | preview and save corrections on the local review page |
 | `propose.py`, `crops.py` | draw the numbered boxes and gridded zooms used to pick prompts |
 | `judge.py` | scores the shape thresholds against recorded human verdicts |
 | `leaks.py` | checks the repo and unpushed commits for real players |

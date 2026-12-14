@@ -117,6 +117,12 @@ Loading SAM and the clip adds 1.7 to 5.2 s to either. The window costs about 0.5
 
 ### Checking corrections
 
+`review --edit` requires an explicit manifest and one mystery player. It builds the normal review page and serves a copy with controls at a random loopback URL. Only that page and the preview and save actions are available. The server embeds the review media in the page and checks the host and origin on writes. The offline page stays read-only.
+
+The editor maps clicks to the normalized overlay's own dimensions. It adds the trim offset to the playback frame. A click on an existing prompt extends its points or exclusions and keeps its box. When a frame has several prompts for the player, the last one supplies the preview mask and receives the clicks. Any other frame gets a new refine. Each session keeps hard links to the normalized video and mask caches it opened, plus a copy of the build record. A later build can replace the files without switching the footage in the editor. Preview runs the same SAM prompts as `clips.py preview` in a temporary directory. It leaves the built masks and videos alone.
+
+Save accepts only the latest successful preview in the session. A new preview invalidates the previous one. Both the editor and `add` lock the manifest directory while they compare the original bytes and replace the file. A change since the initial read cancels the save. The next build uses the usual prompt cache keys.
+
 `preview` compares the mystery player's prompted frames against his last built SAM masks. `window` compares every frame it tracks for him. Pink shows lost pixels and cyan shows additions. Losing at least 5% of the old mask prints `CHECK` and adds that frame to the window sheet even if the requested step skips it. A full rebuild of `masks.npz` reports the same losses across the whole track. Gains elsewhere cannot cancel losses. A window has less tracking history and a correction may intentionally remove pixels, so the warning asks for a look.
 
 `build.json` remembers the player's object index, object cache name, clip recipe and mask recipe. Comparisons read that one object cache and skip stale footage, a changed mystery index or a cache that now belongs to another object. For older builds the ordered mask recipe hash can identify the previous cache when only the mystery player's prompts changed. If it cannot, build once before editing to establish the baseline.
