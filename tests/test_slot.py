@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import signal
 import subprocess
@@ -59,7 +60,7 @@ class SlotCase(unittest.TestCase):
         self.addCleanup(redirect.__exit__, None, None, None)
 
     def tickets(self) -> list[Path]:
-        return list(self.queue.glob("*"))
+        return list(self.queue.glob("[0-9]*"))
 
 
 class Queue(SlotCase):
@@ -146,6 +147,24 @@ class Queue(SlotCase):
         self.assertEqual(self.tickets(), [])
 
 
+class Priority(SlotCase):
+    def test_a_sparse_window_still_pays_for_each_frame_and_object(self):
+        clip = clips.load_manifest(clips.SAMPLE_MANIFEST)[1]
+        art = clips.Artifacts(self.state)
+        art.ledger["clip.mp4"] = "recipe"
+        with (
+            mock.patch.object(clips, "normalized", return_value=(art, self.state, self.state)),
+            mock.patch.object(clips, "venv_step"),
+        ):
+            for frames, objects, quick in [
+                ([20, 51], [0, 0], True),
+                ([20, 52], [0], False),
+                ([20, 36], [0, 1], False),
+            ]:
+                clips.window(clip, frames, objects)
+                self.assertEqual(json.loads(clips.SAM_HOLDER.read_text())["quick"], quick)
+
+
 class Slot(SlotCase):
     def setUp(self):
         super().setUp()
@@ -155,11 +174,11 @@ class Slot(SlotCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def waiter(self, name: str) -> threading.Thread:
+    def waiter(self, name: str, *, quick: bool = False) -> threading.Thread:
         """Start a thread that waits for the slot, notes its name once it holds it, and return once it is in line."""
 
         def wait():
-            with sam_slot(CLIP, name):
+            with sam_slot(CLIP, name, quick=quick):
                 self.order.append(name)
 
         queued = len(self.tickets())
@@ -176,6 +195,43 @@ class Slot(SlotCase):
             thread.join(10)
         self.assertEqual(self.order, names)
         self.assertEqual(self.tickets(), [])
+
+    def test_a_backlog_alternates_between_quick_checks_and_build_steps(self):
+        with sam_slot(CLIP, "holder"):
+            threads = [self.waiter("build"), self.waiter("detail")]
+            threads.extend(self.waiter(name, quick=True) for name in ("preview", "window", "edit"))
+            self.assertEqual(self.order, [])
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(self.order, ["preview", "build", "window", "detail", "edit"])
+        self.assertEqual(self.tickets(), [])
+
+    def test_a_build_follows_a_quick_holder_even_as_more_previews_arrive(self):
+        with sam_slot(CLIP, "preview", quick=True):
+            quick = self.waiter("window", quick=True)
+            batch = self.waiter("build")
+        quick.join(10)
+        batch.join(10)
+        self.assertEqual(self.order, ["build", "window"])
+
+    def test_a_legacy_waiter_keeps_the_queue_in_arrival_order(self):
+        self.queue.mkdir()
+        legacy = self.queue / "00000000000000000001-123"
+        with legacy.open("w") as file:
+            clips.fcntl.flock(file, clips.fcntl.LOCK_EX)
+            with take_ticket(self.queue) as build, take_ticket(self.queue, quick=True) as preview:
+                self.assertEqual([tickets_ahead(t) for t in (build, preview)], [1, 2])
+        with take_ticket(self.queue) as build, take_ticket(self.queue, quick=True) as preview:
+            self.assertEqual([tickets_ahead(t) for t in (build, preview)], [1, 0])
+        self.assertEqual(self.tickets(), [])
+
+    def test_a_suspended_join_does_not_block_an_already_queued_job(self):
+        with (self.state / "sam-queue.join").open("w") as joining:
+            with sam_slot(CLIP, "holder"):
+                queued = self.waiter("build")
+                clips.fcntl.flock(joining, clips.fcntl.LOCK_EX)
+            queued.join(1)
+            self.assertEqual(self.order, ["build"])
 
     def test_a_free_slot_is_left_to_an_older_waiter(self):
         with take_ticket(self.queue):

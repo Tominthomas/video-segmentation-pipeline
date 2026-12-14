@@ -90,13 +90,15 @@ Nothing beats bfloat16. Float16 and the faster MLX variant land inside its range
 
 Tracking, matting, the detail pass, `preview` and `window` each take the machine's one SAM slot, a flock on `~/.local/state/bagwork/sam.lock`. The step's worker inherits the lock's fd, so a killed build whose worker lives on still holds the slot. `sam-holder.json` beside it records who holds it.
 
-The slot is first come, first served. Each waiter puts a ticket in `sam-queue/`, an empty file named by its number in line and pid, and tries the lock only when no live waiter's ticket is older. Waiters join one at a time under a flock on `sam-queue.join`, and each takes the number after the highest ticket in the folder, so the order does not depend on the clock. Joining takes a moment. A step that waits to join prints `waiting to join the SAM queue` every 30 seconds, which means a job was suspended mid-join: resume or kill that job, and the kernel frees the join lock. The ticket goes away when its waiter gets the slot, fails or is interrupted. A waiter holds a flock on its own ticket, and the kernel drops that flock when the waiter dies. Any waiter behind a ticket with no flock removes it, so a killed waiter never blocks the line. The pid in the name is only for people reading the folder: the machine reuses pids, so a live pid does not prove the waiter is alive.
+When both groups have work, short checks and longer jobs alternate. Within each group the oldest live ticket goes first. The holder record says which group took the last turn. No job interrupts the holder. A new arrival can change the projected wait count.
 
-Each step queues on its own and goes to the back of the line. `track.py` runs all of a clip's groups in one hold, so a build queues at most twice, once to track and once for the matte or detail pass. A long build therefore lets the others run before its second pass.
+A `preview` qualifies for a short turn with at most 32 prompts across all objects. A `window` qualifies when the inclusive frame span times the number of distinct objects is at most 32. A step between listed frames changes what the sheet shows, but SAM still tracks the whole span. Builds, matte and detail passes always take long turns. Each pass queues separately.
+
+A ticket in `sam-queue/` names the arrival number, pid and group. Waiters hold a flock on their own ticket. The kernel drops the flock on exit, so the next waiter can remove a dead ticket even if the machine reuses the pid. The flock on `sam-queue.join` serializes ticket numbering. The next number follows the highest ticket still present. The chosen waiter tries the GPU lock without blocking. Once it holds that lock, it checks the order again before recording its turn. A suspended joiner cannot block tickets already in line. A job suspended inside that lock triggers a wait message every 30 seconds.
 
 While it waits, a step prints its place in line every 30 seconds, such as `waiting for SAM, 2 ahead`. The count leaves the holder out. The waiter at the front also prints who holds the slot and its progress, such as `waiting for SAM, 0 ahead, held by ...`. Waiters further back have not tried the lock, so they make no claim about it.
 
-A job started from older code takes no ticket and can still take a free slot ahead of the line, so the order holds only once every running job has this queue. Once it holds the slot, it waits until `BAGWORK_MIN_FREE` percent of memory is free.
+While any waiter has an older ticket without a group, everyone follows arrival order. Jobs that predate tickets can still take a free slot ahead of the line. Once it holds the slot, it waits until `BAGWORK_MIN_FREE` percent of memory is free.
 
 ### Window
 
@@ -114,6 +116,12 @@ A refine changes its object's cache key, so `build` tracks that object again ove
 Loading SAM and the clip adds 1.7 to 5.2 s to either. The window costs about 0.5 s a frame, the same rate as a full track, so it saves in proportion to the frames it skips. End to end, `clips.py window` took 17.4 to 20.7 s when the SAM slot was free. Repeated runs gave identical masks, and `masks.npz`, the object caches and `build.json` hashed the same before and after.
 
 ### Checking corrections
+
+`review --edit` requires an explicit manifest and one mystery player. It builds the normal review page and serves a copy with controls at a random loopback URL. Only that page and the preview and save actions are available. The server embeds the review media in the page and checks the host and origin on writes. The offline page stays read-only.
+
+The editor maps clicks to the normalized overlay's own dimensions. It adds the trim offset to the playback frame. A click on an existing prompt extends its points or exclusions and keeps its box. When a frame has several prompts for the player, the last one supplies the preview mask and receives the clicks. Any other frame gets a new refine. Each session keeps hard links to the normalized video and mask caches it opened, plus a copy of the build record. A later build can replace the files without switching the footage in the editor. Preview runs the same SAM prompts as `clips.py preview` in a temporary directory. It leaves the built masks and videos alone.
+
+Save accepts only the latest successful preview in the session. A new preview invalidates the previous one. Both the editor and `add` lock the manifest directory while they compare the original bytes and replace the file. A change since the initial read cancels the save. The next build uses the usual prompt cache keys.
 
 `preview` compares the mystery player's prompted frames against his last built SAM masks. `window` compares every frame it tracks for him. Pink shows lost pixels and cyan shows additions. Losing at least 5% of the old mask prints `CHECK` and adds that frame to the window sheet even if the requested step skips it. A full rebuild of `masks.npz` reports the same losses across the whole track. Gains elsewhere cannot cancel losses. A window has less tracking history and a correction may intentionally remove pixels, so the warning asks for a look.
 

@@ -1,0 +1,168 @@
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{max-width:1600px;margin:auto;background:#101214;color:#eef1f4;font:14px system-ui}
+.local{margin:0;color:#b2bac4;font-size:12px}
+#tools,.actions,#position{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#tools{margin:10px 0 16px;justify-content:space-between}
+#tools h1{font-size:19px;margin:0;font-weight:650}
+button,input{border:1px solid #48505a;background:#242930;color:inherit;padding:8px 12px;border-radius:7px;font:inherit}
+button{cursor:pointer;font-weight:550}
+button:enabled:hover{border-color:#e4edf6}
+button:disabled{opacity:.45;cursor:default}
+input{width:5em;text-align:center;font-variant-numeric:tabular-nums}
+#keep[aria-pressed=true]{color:#86edc1;background:#193c30;border-color:currentColor}
+#avoid[aria-pressed=true]{color:#ff998e;background:#492523;border-color:currentColor}
+#preview:enabled,#save:enabled{color:#081821;background:#aadaff;border-color:transparent}
+.pair{align-items:center;gap:14px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.pair section{min-width:0}
+.pair h2{font-size:13px;font-weight:550;color:#c7d0da;margin:0 0 8px}
+#source{position:relative;cursor:crosshair}
+.dot{position:absolute;pointer-events:none;transform:translate(-50%,-50%);font:bold 13px/15px system-ui;
+  background:#64f0b0;color:#080a0d;border:1.5px solid #111;width:15px;text-align:center;border-radius:50%}
+.dot.avoid{background:#ff8379}
+[hidden]{display:none!important}
+.actions{margin:14px 0 8px}
+#preview{margin-left:auto}
+#message{margin:0 0 18px;line-height:1.5;color:#bfd6e5}
+#message.error{color:#ff998e}
+#comparison{cursor:zoom-in}
+#large{padding:0;background:#111;border:1px solid #636e7a;max-width:96vw;cursor:zoom-out}
+#large::backdrop{background:#040608dd}
+@media(max-width:760px){.stills{grid-template-columns:1fr 1fr}.pair{grid-template-columns:1fr}
+  #preview{margin:0}body{padding:10px}button,input{padding:7px 9px}}
+</style>
+<header id="tools">
+  <h1>Mask correction</h1>
+  <div id="position">
+    <label for="frame">Frame</label>
+    <button id="prev" aria-label="Previous frame">‹</button>
+    <input id="frame" type="number" step="1">
+    <button id="next" aria-label="Next frame">›</button>
+  </div>
+</header>
+<div class="actions">
+  <button id="keep" aria-pressed="true">+ Keep</button>
+  <button id="avoid" aria-pressed="false">− Avoid</button>
+  <button id="undo">Undo</button>
+  <button id="clear">Clear</button>
+  <button id="preview">Preview mask</button>
+  <button id="save">Save correction</button>
+</div>
+<p id="message" role="status"></p>
+<dialog id="large"><img alt="Full size mask preview"></dialog>
+<script>
+(() => {
+  const byId = id => document.getElementById(id);
+  const pair = sil.parentElement, actions = document.querySelector(".actions");
+  const message = byId("message"), frame = byId("frame"), first = +line.dataset.first, last = first + frames - 1;
+  pair.before(byId("tools"));
+  pair.after(actions, message);
+  pair.insertAdjacentHTML("beforeend", `
+    <section><h2 id="caption">Last build</h2><img id="comparison" hidden alt="Proposed SAM mask"></section>
+    <section><h2>Source overlay · Player {player}</h2><div id="source"></div></section>`);
+  const result = byId("comparison"), source = byId("source"), large = byId("large");
+  result.before(sil);
+  source.append(ovl);
+  frame.min = first;
+  frame.max = last;
+  const current = () => first + Math.min(frames - 1, Math.floor(sil.currentTime * fps + 0.0001));
+  const clicks = [];
+  let mode = "keep", token = null, busy = false;
+  const hint = "Pause on a frame. Click the source overlay to keep part of the player or avoid the background.";
+  function update(text, error = false) {
+    const locked = clicks.length > 0 || busy;
+    sil.inert = line.parentElement.inert = frame.disabled = locked;
+    sil.controls = !locked;
+    byId("prev").disabled = locked || current() <= first;
+    byId("next").disabled = locked || current() >= last;
+    for (const name of ["keep", "avoid"]) {
+      byId(name).setAttribute("aria-pressed", name === mode);
+      byId(name).disabled = busy;
+    }
+    byId("undo").disabled = byId("clear").disabled = busy || !clicks.length;
+    byId("preview").disabled = busy || !clicks.length || !!token;
+    byId("save").disabled = busy || !token;
+    if (document.activeElement !== frame) frame.value = current();
+    if (text) {
+      message.textContent = text;
+      message.classList.toggle("error", error);
+    }
+  }
+  function seek(n) {
+    sil.pause();
+    sil.currentTime = (Math.max(first, Math.min(last, n)) - first + 0.5) / fps;
+    frame.value = current();
+    update(hint);
+  }
+  frame.onchange = () => seek(Math.round(+frame.value));
+  byId("prev").onclick = () => seek(current() - 1);
+  byId("next").onclick = () => seek(current() + 1);
+  sil.addEventListener("timeupdate", () => update());
+  for (const name of ["keep", "avoid"]) byId(name).onclick = () => { mode = name; update(); };
+  function redraw(text) {
+    token = null;
+    if (result.src) URL.revokeObjectURL(result.src);
+    result.hidden = true;
+    sil.hidden = false;
+    byId("caption").textContent = "Last build";
+    source.querySelectorAll(".dot").forEach(dot => dot.remove());
+    for (const [kind, x, y] of clicks) {
+      const dot = document.createElement("span");
+      dot.className = "dot " + kind;
+      dot.textContent = kind === "keep" ? "+" : "−";
+      dot.style.left = (x + 0.5) / ovl.videoWidth * 100 + "%";
+      dot.style.top = (y + 0.5) / ovl.videoHeight * 100 + "%";
+      source.append(dot);
+    }
+    update(text || (clicks.length ? "Preview your marks or clear them to change frames." : hint));
+  }
+  ovl.onclick = e => {
+    if (busy) return;
+    if (!sil.paused) { sil.pause(); return; }
+    if (ovl.seeking || sil.seeking || ovl.readyState < 2) return update("Wait for the frame to load.");
+    const rect = ovl.getBoundingClientRect();
+    const x = Math.floor((e.clientX - rect.left) / rect.width * ovl.videoWidth);
+    const y = Math.floor((e.clientY - rect.top) / rect.height * ovl.videoHeight);
+    const old = clicks.findIndex(([, a, b]) => a === x && b === y);
+    if (old >= 0) clicks.splice(old, 1);
+    clicks.push([mode, x, y]);
+    redraw();
+  };
+  byId("undo").onclick = () => { clicks.pop(); redraw(); };
+  byId("clear").onclick = () => { clicks.length = 0; redraw(); };
+  result.onclick = () => { large.querySelector("img").src = result.src; large.showModal(); };
+  large.onclick = () => large.close();
+  async function submit(action) {
+    busy = true;
+    const saving = action === "save";
+    update(saving ? "Saving the correction…" : "Waiting for the GPU and running SAM. Keep this page open.");
+    try {
+      const body = saving ? {token} : {frame: current(), clicks};
+      const response = await fetch(action, {
+        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+      });
+      if (!response.ok) throw new Error(await response.text());
+      if (saving) {
+        clicks.length = 0;
+        redraw("Saved to the manifest. The videos show the last build. Run review again to rebuild.");
+      } else {
+        result.src = URL.createObjectURL(await response.blob());
+        await result.decode();
+        token = response.headers.get("X-Preview");
+        sil.hidden = true;
+        result.hidden = false;
+        byId("caption").textContent = "SAM preview · Click to enlarge";
+        update("Pink shows lost pixels. Cyan shows additions. Check the whole player before saving.");
+      }
+    } catch (error) {
+      update(error.message, true);
+    } finally {
+      busy = false;
+      update();
+    }
+  }
+  byId("preview").onclick = () => submit("preview");
+  byId("save").onclick = () => submit("save");
+  update(hint);
+})();
+</script>

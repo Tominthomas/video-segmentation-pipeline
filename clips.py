@@ -11,13 +11,14 @@
                                                                 objects tracked over a few frames, to check a refine
   python3 clips.py propose [--manifest FILE] id --frame N   numbered player and ball boxes to prompt by
   python3 clips.py review [--manifest FILE] id         build, then a local review.html with overlay and QC
+  python3 clips.py review --edit --manifest FILE id   mark, preview and save a mystery player correction
   python3 clips.py crops [--manifest FILE] id --frames 140-160:4,171 --box x0,y0,x1,y1
                                                                 gridded zooms of a region, to read ball_keys off
   python3 clips.py crops [--manifest FILE] id --frames 40-70:3 --detail
                                                                 the detail pass's crops, to read detail refines off
 
 The manifest defaults to fixtures/clips.json, the public sample clips. Real puzzles keep theirs outside the repo, so
-add, which writes to the manifest, needs --manifest.
+add and review --edit require an explicit --manifest.
 
 Needs yt-dlp and ffmpeg on PATH. Output goes to media/, which is git-ignored.
 """
@@ -38,10 +39,12 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
-from itertools import pairwise
+from dataclasses import dataclass, replace
+from itertools import pairwise, zip_longest
 from pathlib import Path
 from typing import IO, Any
+
+import editor
 
 ROOT = Path(__file__).resolve().parent
 SAMPLE_MANIFEST = ROOT / "fixtures" / "clips.json"
@@ -100,8 +103,8 @@ SHAPES = ("auto", "detail", "matte", "sam")
 SAM_LOCK = Path.home() / ".local" / "state" / "bagwork" / "sam.lock"
 # Waiters open the lock with "w", which truncates it, so the holder says who it is in a file of its own.
 SAM_HOLDER = SAM_LOCK.with_name("sam-holder.json")
-# One Ticket per waiter, so the slot goes to whoever has waited longest (docs/SPEC.md#the-sam-slot).
 SAM_QUEUE = SAM_LOCK.with_name("sam-queue")
+QUICK_LIMIT = 32
 WAIT_REPORT = 30
 MIN_FREE = int(os.environ.get("BAGWORK_MIN_FREE", "30"))
 
@@ -161,11 +164,11 @@ def parse_crop(raw: dict) -> Crop:
     return Crop(width=int(raw["size"][0]), height=int(raw["size"][1]), path=path)
 
 
-def load_manifest(path: Path) -> list[Clip]:
+def load_manifest(path: Path, original: bytes | None = None) -> list[Clip]:
     if not path.is_file():
         sys.exit(f"no manifest at {path}")
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(original if original is not None else path.read_bytes())
     except json.JSONDecodeError as e:
         sys.exit(f"{path}: {e}")
     clips = []
@@ -349,8 +352,6 @@ def try_flock(file: IO) -> bool:
 
 @dataclass(frozen=True, order=True)
 class Ticket:
-    """A waiter's place in line: an empty file named by its number in line and pid, so tickets sort by arrival."""
-
     path: Path
 
     def waiting(self) -> bool:
@@ -364,14 +365,7 @@ class Ticket:
 
 
 @contextmanager
-def take_ticket(queue: Path):
-    """Join the back of the queue folder and yield the Ticket, which leaves the queue on exit.
-
-    Waiters join one at a time, under a flock on a file beside the folder, and each takes the number after the
-    highest ticket there. So a ticket is in the folder before any later one is numbered, and no later waiter can
-    miss it or sort ahead of it. The clock would not do: it can step back and hand a later waiter an earlier name.
-    Joining takes a moment, so a wait here means a joiner is suspended, and it is reported every WAIT_REPORT seconds.
-    """
+def queue_lock(queue: Path):
     queue.mkdir(parents=True, exist_ok=True)
     with queue.with_name(f"{queue.name}.join").open("w") as joining:
         reported = time.monotonic()
@@ -380,8 +374,15 @@ def take_ticket(queue: Path):
                 print(f"  waiting to join the SAM queue: a job holds {joining.name} and may be suspended", flush=True)
                 reported = time.monotonic()
             time.sleep(0.05)
+        yield
+
+
+@contextmanager
+def take_ticket(queue: Path, *, quick: bool = False):
+    with queue_lock(queue):
         last = max((int(path.name.split("-")[0]) for path in queue.glob("[0-9]*")), default=0)
-        ticket = Ticket(queue / f"{last + 1:020d}-{os.getpid()}")
+        lane = "quick" if quick else "batch"
+        ticket = Ticket(queue / f"{last + 1:020d}-{os.getpid()}-{lane}")
         tmp = queue / f".tmp-{ticket.path.name}"
         f = tmp.open("w")
         try:
@@ -399,44 +400,53 @@ def take_ticket(queue: Path):
 
 
 def tickets_ahead(ticket: Ticket) -> int:
-    """How many waiters joined the ticket's queue before it, removing the tickets of any that died."""
-    ahead = 0
+    waiting = []
     for other in sorted(Ticket(path) for path in ticket.path.parent.glob("[0-9]*")):
-        if other >= ticket:
-            break
         if other.waiting():
-            ahead += 1
+            waiting.append(other)
         else:
             other.path.unlink(missing_ok=True)
-    return ahead
+    quick = [t for t in waiting if t.path.name.endswith("-quick")]
+    batch = [t for t in waiting if t.path.name.endswith("-batch")]
+    legacy_waiter = len(quick) + len(batch) != len(waiting)
+    if legacy_waiter or not quick or not batch:
+        return waiting.index(ticket)
+    last_quick = SAM_HOLDER.exists() and json.loads(SAM_HOLDER.read_text()).get("quick")
+    lanes = (batch, quick) if last_quick else (quick, batch)
+    order = [t for pair in zip_longest(*lanes) for t in pair if t is not None]
+    return order.index(ticket)
 
 
 @contextmanager
-def sam_slot(clip: Clip, command: str, log: Path | None = None):
-    """Hold the machine's one SAM slot and yield its fd: wait for any other SAM job and for every job that
-    queued earlier, then for MIN_FREE percent free.
-
-    A flock lasts until every process sharing its fd exits, so a killed build never leaves a stale lock. Pass the fd
-    to the SAM worker, so a killed build whose worker lives on still holds the slot. The wait is first come, first
-    served: each call joins the back of SAM_QUEUE, and only the front waiter tries the lock. While it waits, it
-    reports its place in line every WAIT_REPORT seconds, and at the front who holds the slot. Once it holds the
-    slot, it leaves the queue and records itself for the next waiter.
-    """
+def sam_slot(clip: Clip, command: str, log: Path | None = None, *, quick: bool = False):
+    """Pass the yielded fd to the worker so it keeps the slot if we die."""
     SAM_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with SAM_LOCK.open("w") as lock:
-        with take_ticket(SAM_QUEUE) as ticket:
+        with take_ticket(SAM_QUEUE, quick=quick) as ticket:
             reported = float("-inf")
-            while (ahead := tickets_ahead(ticket)) or not try_flock(lock):
+            while True:
+                ahead = tickets_ahead(ticket)
+                if not ahead and try_flock(lock):
+                    ahead = tickets_ahead(ticket)
+                    if not ahead:
+                        break
+                    fcntl.flock(lock, fcntl.LOCK_UN)
                 if time.monotonic() - reported >= WAIT_REPORT:
-                    # Only the front waiter has tried the lock, so only it knows the slot is held.
                     held = "" if ahead else f", held by {sam_holder()}"
                     print(f"  waiting for SAM, {ahead} ahead{held}", flush=True)
                     reported = time.monotonic()
                 time.sleep(1)
-        record = {"clip": clip.id, "command": command, "pid": os.getpid(), "started": time.time(), "log": log}
-        tmp = SAM_HOLDER.with_name(f".tmp-{SAM_HOLDER.name}")
-        tmp.write_text(json.dumps(record, default=str))
-        tmp.replace(SAM_HOLDER)
+            record = {
+                "clip": clip.id,
+                "command": command,
+                "quick": quick,
+                "pid": os.getpid(),
+                "started": time.time(),
+                "log": log,
+            }
+            tmp = SAM_HOLDER.with_name(f".tmp-{SAM_HOLDER.name}")
+            tmp.write_text(json.dumps(record, default=str))
+            tmp.replace(SAM_HOLDER)
         while (free := free_memory()) < MIN_FREE:
             print(f"  waiting for memory: {free}% free, need {MIN_FREE}%", flush=True)
             time.sleep(30)
@@ -1057,11 +1067,17 @@ def preview(clip: Clip) -> None:
     if not clip.track:
         sys.exit(f"{clip.id} has no track prompts to preview")
     art, _, video = normalized(clip)
-    objects = track_objects(clip.track, art.folder, art.ledger["clip.mp4"])
     out = art.folder / "preview"
     shutil.rmtree(out, ignore_errors=True)
+    preview_masks(clip, art, video, out)
+
+
+def preview_masks(clip: Clip, art: Artifacts, video: Path, out: Path) -> None:
+    assert clip.track is not None
+    objects = track_objects(clip.track, art.folder, art.ledger["clip.mp4"])
     spec = {"objects": objects, "compare": comparison(clip, art, video, objects)}
-    with sam_slot(clip, "preview") as slot:
+    prompts = sum(len(obj["prompts"]) for obj in objects)
+    with sam_slot(clip, "preview", quick=prompts <= QUICK_LIMIT) as slot:
         venv_step(clip, TRACK, video, spec, out, flags=("--preview",), slot=slot)
 
 
@@ -1079,14 +1095,18 @@ def window(clip: Clip, frames: list[int], chosen: list[int]) -> None:
         sys.exit(f"{clip.id} has no track prompts to window")
     art, _, video = normalized(clip)
     objects = track_objects(clip.track, art.folder, art.ledger["clip.mp4"])
+    if not frames or not chosen:
+        sys.exit("window needs at least one frame and one object")
     if unknown := [i for i in chosen if not 0 <= i < len(objects)]:
         sys.exit(f"{clip.id} has objects 0 to {len(objects) - 1}, not {', '.join(map(str, unknown))}")
+    selected = sorted(set(chosen))
     spec = {
         "objects": objects,
-        "window": {"objects": sorted(set(chosen)), "frames": frames},
+        "window": {"objects": selected, "frames": frames},
         "compare": comparison(clip, art, video, objects),
     }
-    with sam_slot(clip, "window") as slot:
+    work = (max(frames) - min(frames) + 1) * len(selected)
+    with sam_slot(clip, "window", quick=work <= QUICK_LIMIT) as slot:
         venv_step(clip, TRACK, video, spec, art.folder / "window.png", flags=("--window",), slot=slot)
 
 
@@ -1124,7 +1144,23 @@ def crops(clip: Clip, frames: list[int], box: list[int] | None, detail: bool) ->
     venv_step(clip, CROPS, video, sheet, art.folder / ("detail.png" if detail else "crops.png"))
 
 
-def review(clip: Clip) -> None:
+def preview_inputs(art: Artifacts, objects: list[dict], folder: Path) -> Artifacts:
+    """Pin the files the page shows. A later build can replace the same clip's files while the editor is open."""
+    (folder / "objects").mkdir()
+    (folder / "build.json").write_text(json.dumps(art.ledger))
+    for name in ("clip.mp4", "masks.npz"):
+        (folder / name).hardlink_to(art.folder / name)
+    for obj in objects:
+        cache = Path(obj["cache"])
+        dest = folder / "objects" / cache.name
+        if cache.exists() and not dest.exists():
+            dest.hardlink_to(cache)
+    if json.loads(art.ledger_path.read_bytes()) != art.ledger:
+        sys.exit("The build changed. Restart review to load the latest clip.")
+    return Artifacts(folder)
+
+
+def review(clip: Clip, target: editor.Target | None = None) -> None:
     """Build the clip, then write review.html in its folder. The page shows source video, so it stays local."""
     if not clip.track:
         sys.exit(f"{clip.id} has no track to review")
@@ -1137,6 +1173,29 @@ def review(clip: Clip) -> None:
     render = prepare_shape(clip, art, source, render, objects)
     flags = json.loads((art.folder / "qc.json").read_text())["flags"]
     venv_step(clip, REVIEW, video, {"render": render, "flags": flags}, art.folder)
+    if target is None:
+        return
+    stream = probe(art.folder / "review" / "overlay.mp4")["streams"][0]
+    first = render.get("frames", [0])[0]
+    frames = range(first, first + int(stream["nb_frames"]))
+    size = stream["width"], stream["height"]
+
+    with tempfile.TemporaryDirectory(dir=art.folder) as tmp:
+        inputs = preview_inputs(art, objects, Path(tmp))
+
+        def render_preview(track: dict, frame: int) -> bytes:
+            with tempfile.TemporaryDirectory() as out:
+                preview_masks(replace(clip, track=track), inputs, inputs.folder / "clip.mp4", Path(out))
+                return (Path(out) / f"{frame:05d}.png").read_bytes()
+
+        session = editor.Editor(target, frames, size, render_preview)
+        server, url = editor.server(session, editor.review_page(art.folder, target.player))
+        with server:
+            print(f"  Open {url} to correct the mask. Press Ctrl+C to stop.")
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                print("  Editor stopped.")
 
 
 def scout(url: str) -> Path:
@@ -1210,7 +1269,8 @@ def add(manifest: Path, url: str, player: str, clip_id: str | None) -> None:
 
     The stub holds only id, player, title and url. Prompts, the window and the trim come after scouting.
     """
-    entries = json.loads(manifest.read_text()) if manifest.exists() else []
+    original = manifest.read_bytes() if manifest.exists() else None
+    entries = json.loads(original) if original is not None else []
     info = json.loads(run(["yt-dlp", "--no-warnings", "--no-playlist", "-f", FETCH_FORMAT, "-j", url]))
     clip_id = clip_id or f"{player.rsplit(maxsplit=1)[-1].lower()}-{info['id']}"
     if not CLIP_ID.fullmatch(clip_id):
@@ -1225,9 +1285,10 @@ def add(manifest: Path, url: str, player: str, clip_id: str | None) -> None:
     cuts = ", ".join(f"{t:.1f}s" for t in scene_cuts(video)) or "none"
     print(f"{float(probe(video)['format']['duration']):.1f}s, {width}x{height} {shape}, scene cuts: {cuts}")
     entries.append({"id": clip_id, "player": player, "title": info["title"], "url": url})
-    tmp = manifest.with_name(f".tmp-{manifest.name}")
-    tmp.write_text(json.dumps(entries, indent=2) + "\n")
-    tmp.replace(manifest)
+    try:
+        editor.replace_manifest_if_unchanged(manifest, original, entries)
+    except editor.Conflict as error:
+        sys.exit(str(error))
     print(f"added {clip_id} to {manifest}")
 
 
@@ -1266,6 +1327,9 @@ def command_line() -> argparse.ArgumentParser:
         one = sub.add_parser(name)
         one.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
         one.add_argument("id")
+        if name == "review":
+            one.set_defaults(manifest=None)
+            one.add_argument("--edit", action="store_true", help="serve a local mask editor, needs --manifest")
         if name == "propose":
             one.add_argument("--frame", type=int, required=True)
     crops_cmd = sub.add_parser("crops")
@@ -1298,7 +1362,11 @@ def main() -> None:
     content = os.environ.get("BAGWORK_CONTENT", "")
     if args.command == "approve" and not (content and Path(content).is_dir()):
         sys.exit("approve copies into $BAGWORK_CONTENT/approved; set BAGWORK_CONTENT to an existing folder")
-    clips = load_manifest(args.manifest)
+    editing = args.command == "review" and args.edit
+    if editing and (args.manifest is None or not args.manifest.is_file()):
+        sys.exit("review --edit needs an existing --manifest FILE")
+    original = args.manifest.read_bytes() if editing else None
+    clips = load_manifest(args.manifest or SAMPLE_MANIFEST, original)
     one_clip = {
         "preview": preview,
         "propose": lambda clip: propose(clip, args.frame),
@@ -1310,7 +1378,14 @@ def main() -> None:
         clip = next((c for c in clips if c.id == args.id), None)
         if clip is None:
             sys.exit(f"unknown clip id: {args.id}")
-        one_clip[args.command](clip)
+        if original is None:
+            one_clip[args.command](clip)
+            return
+        try:
+            target = editor.Target.select(args.manifest, original, clips.index(clip))
+        except ValueError as error:
+            sys.exit(str(error))
+        review(clip, target)
         return
     if args.ids:
         unknown = set(args.ids) - {c.id for c in clips}
