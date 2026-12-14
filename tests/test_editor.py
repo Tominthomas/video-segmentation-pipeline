@@ -160,3 +160,92 @@ class Corrections(unittest.TestCase):
         self.assertEqual(request(save, {"token": token})[0], 200)
         self.player["refine"][0]["points"].append([9, 10])
         self.assertEqual(json.loads(self.path.read_bytes()), self.entries)
+
+
+class BallCorrections(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "clips.json"
+        self.track: dict = {
+            "objects": [{"kind": "player", "mystery": True}, {"kind": "ball"}],
+            "frame": 11,
+            "ball_keys": [[5, -200, -200], [11, 40, 50], [20, 20, 30]],
+            "ball_hidden": [[9, 10], [14, 16]],
+        }
+        self.entries = [{"track": self.track}, {"id": "untouched"}]
+        original = json.dumps(self.entries).encode()
+        self.path.write_bytes(original)
+        self.target = editor.Target.select(self.path, original, 0)
+        self.movies = []
+
+        def movie(track):
+            self.movies.append(track)
+            return b"movie"
+
+        self.session = editor.Editor(self.target, range(10, 15), (100, 80), lambda *_: b"png", movie)
+
+    def preview(self, **updates):
+        body = {"kind": "ball", "action": "place", "frame": 11, "adaptive": True, "occlusion": True}
+        return self.session.preview({**body, **updates})
+
+    def test_offscreen_keys_appear_as_hides_without_rewriting_the_manifest(self):
+        state = self.session.ball_state()
+        assert state is not None
+        self.assertEqual(state["keys"], [11, 20])
+        self.assertEqual(state["hidden"], [[5, 5], [9, 10], [14, 16]])
+        self.assertEqual(self.path.read_bytes(), self.target.original)
+
+    def test_preview_before_save_and_split_the_hidden_range_on_placement(self):
+        token, data = self.preview(action="hide", frame=11, last=13)
+        self.assertEqual(data, b"movie")
+        self.assertEqual(self.path.read_bytes(), self.target.original)
+        self.assertEqual(self.movies[-1]["ball_hidden"], [[9, 16]])
+        self.session.save(token)
+        self.assertEqual(json.loads(self.path.read_bytes())[0]["track"], self.movies[-1])
+        placed, _ = self.preview(x=0, y=79)
+        self.session.save(placed)
+        self.track.update(
+            ball_keys=[[5, -200, -200], [11, 0, 79], [20, 20, 30]],
+            ball_hidden=[[9, 10], [12, 16]],
+            ball_adaptive=True,
+            ball_occlusion=True,
+        )
+        self.assertEqual(json.loads(self.path.read_bytes()), self.entries)
+
+    def test_reset_clears_placements_and_ranges_only_within_the_selected_span(self):
+        token, _ = self.preview(action="reset", frame=10, last=14)
+        self.session.save(token)
+        self.assertEqual(self.movies[-1]["ball_keys"], [[5, -200, -200], [20, 20, 30]])
+        self.assertEqual(self.movies[-1]["ball_hidden"], [[9, 9], [15, 16]])
+
+    def test_the_latest_preview_alone_can_save_settings(self):
+        first, _ = self.preview(action="hide", last=12)
+        second, _ = self.preview(action="settings", occlusion=False)
+        with self.assertRaises(editor.Conflict):
+            self.session.save(first)
+        self.session.save(second)
+        self.track.update(ball_adaptive=True, ball_occlusion=False)
+        self.assertEqual(json.loads(self.path.read_bytes()), self.entries)
+
+    def test_a_saved_player_prompt_needs_a_rebuild_before_a_ball_movie(self):
+        token, _ = self.session.preview({"frame": 11, "clicks": [["keep", 20, 30]]})
+        self.session.save(token)
+        with self.assertRaises(editor.Conflict):
+            self.preview(action="settings")
+        self.assertEqual(self.movies, [])
+
+    def test_invalid_edits_cannot_render_or_save(self):
+        for update in (
+            {"action": "hide", "frame": 9, "last": 11},
+            {"action": "reset", "last": 15},
+            {"action": "hide", "last": 10},
+            {"action": "missing"},
+            {"x": 100, "y": 0},
+            {"x": 0, "y": False},
+            {"action": "settings", "adaptive": 1},
+        ):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                self.preview(**update)
+        self.assertEqual(self.movies, [])
+        self.assertEqual(self.path.read_bytes(), self.target.original)

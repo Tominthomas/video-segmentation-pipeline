@@ -16,7 +16,7 @@ it orange. "ball_edge" draws a dark edge that many pixels wide at 720 tall where
 The ball keeps SAM's own mask on frames where it passes ball_track's checks, so it has the real ball's shape and
 hands cover it. A short gap draws a disc on the cleaned track so the ball doesn't flicker, and a longer one leaves
 it hidden: the ball isn't the focus, and the player is. The full track still steers the crop. "ball_keys"
-[[frame, x, y], ...] place it by hand where SAM's mask can't, such as a ball hidden in a crowd, and always draw.
+[[frame, x, y], ...] place it by hand. "ball_hidden" suppresses drawing after the crop is planned.
 """
 
 import json
@@ -188,23 +188,70 @@ class Track(NamedTuple):
     """The ball per frame: its center (x, y), its radius, and where each center came from, per ball_track()."""
 
     xy: np.ndarray
-    radius: float
+    radius: np.ndarray
     source: np.ndarray
+    hidden: np.ndarray
 
     def seen(self) -> np.ndarray:
         """Per frame, whether SAM's mask or a key placed the ball, rather than a fit or hold inferring it."""
         return np.isin(self.source, ("mask", "key"))
 
     def shown(self) -> np.ndarray:
-        """Per frame, whether the silhouette draws the ball: every seen frame, and each run of inferred ("fit" or
-        "hold") frames up to SHOW_GAP long."""
+        """Show observed positions and short gaps unless a visibility rule hides them."""
         show = self.seen()
         for first, last in runs(np.flatnonzero(np.isin(self.source, ("fit", "hold")))):
             show[first : last + 1] = last - first + 1 <= SHOW_GAP
-        return show
+        return show & ~self.hidden
 
 
-def ball_track(kinds: list[str], masks: np.ndarray, keys: list) -> Track:
+def ball_radii(
+    area: np.ndarray, box: np.ndarray, good: np.ndarray, height: float, size: tuple[int, int], adaptive: bool
+) -> np.ndarray:
+    measured = np.sqrt(area / np.pi)
+    fallback = float(np.median(measured[good])) if good.any() else 0.06 * height
+    if not adaptive:
+        return np.full(len(area), fallback)
+    h, w = size
+    x0, y0, x1, y1 = box.T
+    width, tall = x1 - x0, y1 - y0
+    # A clipped or stretched ball can still locate the center, but its area gives a poor radius.
+    round_enough = np.maximum(width, tall) <= 1.5 * np.minimum(width, tall)
+    samples = np.flatnonzero(good & round_enough & (x0 > 0) & (y0 > 0) & (x1 < w) & (y1 < h))
+    if len(samples) < 2:
+        return np.full(len(area), fallback)
+    smooth = [np.median(measured[samples[np.abs(samples - f) <= 2]]) for f in samples]
+    return np.interp(np.arange(len(area)), samples, smooth)
+
+
+def hidden_frames(ranges: list, count: int) -> np.ndarray:
+    hidden = np.zeros(count, bool)
+    if not isinstance(ranges, list):
+        sys.exit("ball_hidden needs a list of [first, last] frame ranges")
+    for span in ranges:
+        match span:
+            case [start, end] if type(start) is int and type(end) is int and 0 <= start <= end < count:
+                hidden[start : end + 1] = True
+            case _:
+                sys.exit(f"ball_hidden needs 0 <= first <= last < {count}")
+    return hidden
+
+
+def hide_occluded(kinds: list[str], masks: np.ndarray, track: Track) -> None:
+    players = [i for i, kind in enumerate(kinds) if kind == "player"]
+    for f in np.flatnonzero(track.shown() & ~track.seen()):
+        x, y = track.xy[f]
+        radius = track.radius[f]
+        x0, y0 = max(0, int(x - radius)), max(0, int(y - radius))
+        x1, y1 = min(masks.shape[3], int(x + radius) + 1), min(masks.shape[2], int(y + radius) + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        ys, xs = np.ogrid[y0:y1, x0:x1]
+        disc = (xs - x) ** 2 + (ys - y) ** 2 <= radius**2
+        covered = np.any(masks[f, players, y0:y1, x0:x1], axis=0)
+        track.hidden[f] = disc.any() and np.count_nonzero(covered & disc) >= 0.8 * disc.sum()
+
+
+def ball_track(kinds: list[str], masks: np.ndarray, render: dict) -> Track:
     """Per frame the ball's center (x, y), its radius, and where each center came from.
 
     A frame keeps SAM's ball mask ("mask") only when it looks like a ball (see ball_checks), is not latched onto the
@@ -225,13 +272,18 @@ def ball_track(kinds: list[str], masks: np.ndarray, keys: list) -> Track:
         near = candidates[(np.abs(candidates - f) <= BALL_NEIGHBORS) & (candidates != f)]
         if len(near) >= 2 and np.linalg.norm(center[f] - np.median(center[near], axis=0)) > BALL_MAX_JUMP * height:
             good[f] = False
-    radius = float(np.median(np.sqrt(area[good] / np.pi))) if good.any() else 0.06 * height
+    if any(type(render.get(key, False)) is not bool for key in ("ball_adaptive", "ball_occlusion")):
+        sys.exit("ball_adaptive and ball_occlusion must be true or false")
     xy = np.where(good[:, None], center, np.nan)
     source = np.where(good, "mask", "")
-    for f, x, y in keys:
+    for f, x, y in render.get("ball_keys", []):
         if not 0 <= f < len(masks):
             sys.exit(f"ball key frame {f} is outside the clip's {len(masks)} frames")
         xy[f], source[f] = (x, y), "key"
+    hidden = hidden_frames(render.get("ball_hidden", []), len(masks))
+    adaptive = render.get("ball_adaptive", False)
+    samples = (source == "mask") & ~hidden if adaptive else good
+    radius = ball_radii(area, box, samples, height, masks.shape[2:], adaptive)
     known = np.flatnonzero(source != "")
     for first, last in runs(np.flatnonzero(source == "")):
         before = known[(known < first) & (known >= first - FIT_FRAMES)]
@@ -253,28 +305,32 @@ def ball_track(kinds: list[str], masks: np.ndarray, keys: list) -> Track:
         else:
             xy[gap] = rel[0 if len(before) == 0 else -1] + origin[gap]
             source[gap] = "hold"
-    return Track(xy, radius, source)
+    track = Track(xy, radius, source, hidden)
+    if render.get("ball_occlusion"):
+        hide_occluded(kinds, masks, track)
+    return track
 
 
-def fill_ball_masks(kinds: list[str], masks: np.ndarray, keys: list) -> Track | None:
+def fill_ball_masks(kinds: list[str], masks: np.ndarray, render: dict) -> Track | None:
     """Rewrite the ball's masks in place: keep them on ball_track()'s "mask" frames and put a disc on every other
     frame. Print which frames were filled in, and return the track."""
     if "ball" not in kinds:
         return None
-    track = ball_track(kinds, masks, keys)
-    xy, radius, source = track
+    track = ball_track(kinds, masks, render)
+    xy, radius, source = track.xy, track.radius, track.source
     ys, xs = np.ogrid[: masks.shape[2], : masks.shape[3]]
     ball = kinds.index("ball")
     for f, (x, y) in enumerate(xy):
         if source[f] == "mask":
             continue
-        masks[f, ball] = (xs - x) ** 2 + (ys - y) ** 2 <= radius**2 if not np.isnan(x) else False
+        masks[f, ball] = (xs - x) ** 2 + (ys - y) ** 2 <= radius[f] ** 2 if not np.isnan(x) else False
     counts = ", ".join(
         f"{kind} {len(frames)}" + (f" {runs(frames)}" if kind in ("fit", "hold") else "")
         for kind in ("mask", "key", "fit", "hold")
         if len(frames := np.flatnonzero(source == kind))
     )
-    print(f"  ball radius {radius:.1f}: {counts or 'never placed'}", flush=True)
+    size = f"{radius.min():.1f}" if np.ptp(radius) == 0 else f"{radius.min():.1f} to {radius.max():.1f}"
+    print(f"  ball radius {size}: {counts or 'never placed'}", flush=True)
     return track
 
 
@@ -681,7 +737,7 @@ def player_layer(
 def draw_frames(kinds: list[str], masks: np.ndarray, render: dict, clip: Path | None = None) -> Iterator[Image.Image]:
     """Plan the crop over the clip and yield the requested RGB frames. Ball fixes edit masks in place."""
     with np.errstate(divide="ignore", invalid="ignore"):
-        track = fill_ball_masks(kinds, masks, render.get("ball_keys", []))
+        track = fill_ball_masks(kinds, masks, render)
     size, crops = windows(kinds, masks, render, track)
     if track:
         hide_ball(kinds, masks, track)

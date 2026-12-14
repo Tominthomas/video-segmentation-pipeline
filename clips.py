@@ -92,6 +92,7 @@ MATANYONE_COMMIT = "0079197acd6d16a741f71558809c06c586c579e0"
 MATTE_WEIGHTS = MATTE_HOME / "matanyone2.pth"
 MATTE_WEIGHTS_SHA256 = "5e9821e4087231427376b437c85bb6e072b41e582314f06fd524f75bc4af5914"
 TRACK_KEYS = ("frame", "objects")
+BALL_FIELDS = ("ball_keys", "ball_hidden", "ball_adaptive", "ball_occlusion")
 # Part of every tracked object's cache key. Bump it when a track.py or sam-requirements.txt change alters the masks it
 # writes, a change of SAM model included. tests/test_clips.py fails when the pins change and it does not.
 TRACK_VERSION = 2
@@ -1123,8 +1124,8 @@ def crops(clip: Clip, frames: list[int], box: list[int] | None, detail: bool) ->
     if masks.exists() and not current:
         print(f"  masks.npz predates clip.mp4, so no drawn ball; build {clip.id} to place it")
     spec = clip.track or {}
-    keys = spec.get("ball_keys", [])
-    sheet = {"frames": frames, "box": box, "ball_keys": keys, "masks": str(masks) if current else None, "detail": None}
+    ball = {k: spec[k] for k in BALL_FIELDS if k in spec}
+    sheet = {"frames": frames, "box": box, **ball, "masks": str(masks) if current else None, "detail": None}
     if detail:
         found = art.folder / "detail.npz"
         # The detail pass reads the players' masks only, so a re-tracked ball or hoop leaves it current.
@@ -1181,6 +1182,13 @@ def review(clip: Clip, target: editor.Target | None = None) -> None:
     size = stream["width"], stream["height"]
 
     with tempfile.TemporaryDirectory(dir=art.folder) as tmp:
+        baseline = {k: v for k, v in render.items() if k not in BALL_FIELDS}
+        for name in ("matte", "detail"):
+            if name in baseline:
+                original = Path(baseline[name])
+                pinned = Path(tmp) / original.name
+                pinned.hardlink_to(original)
+                baseline[name] = str(pinned)
         inputs = preview_inputs(art, objects, Path(tmp))
 
         def render_preview(track: dict, frame: int) -> bytes:
@@ -1188,7 +1196,16 @@ def review(clip: Clip, target: editor.Target | None = None) -> None:
                 preview_masks(replace(clip, track=track), inputs, inputs.folder / "clip.mp4", Path(out))
                 return (Path(out) / f"{frame:05d}.png").read_bytes()
 
-        session = editor.Editor(target, frames, size, render_preview)
+        def render_ball(track: dict) -> bytes:
+            if free_memory() < MIN_FREE:
+                raise ValueError("Not enough free memory to render. Try again when other jobs finish.")
+            options = {k: track[k] for k in BALL_FIELDS if k in track}
+            with tempfile.TemporaryDirectory() as out:
+                video_path = Path(out) / "preview.mp4"
+                silhouette(clip, inputs.folder / "masks.npz", {**baseline, **options}, video_path)
+                return video_path.read_bytes()
+
+        session = editor.Editor(target, frames, size, render_preview, render_ball)
         server, url = editor.server(session, editor.review_page(art.folder, target.player))
         with server:
             print(f"  Open {url} to correct the mask. Press Ctrl+C to stop.")

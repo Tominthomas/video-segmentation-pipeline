@@ -30,9 +30,32 @@ input{width:5em;text-align:center;font-variant-numeric:tabular-nums}
 #large::backdrop{background:#040608dd}
 @media(max-width:760px){.stills{grid-template-columns:1fr 1fr}.pair{grid-template-columns:1fr}
   #preview{margin:0}body{padding:10px}button,input{padding:7px 9px}}
+#tabs,#ballTools,#ballTools label,#limits,.strip-label{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#tabs button[aria-pressed=true]{background:#374652;color:#d2ecff;border-color:#9cc5e3}
+#tools h1{margin-right:8px}
+#ballTools{margin:14px 0 10px;gap:12px}
+#ballTools button[aria-pressed=true]{background:#493019;color:#ffbf75;border-color:currentColor}
+#ballTools input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:#ffb35e}
+#ballTools input[type=number]{width:4em;padding:7px}
+#ballTools label{gap:5px}
+#ballOptions{display:flex;gap:14px;margin-left:auto;flex-wrap:wrap}
+.strip-label{justify-content:space-between;color:#bbc6d0;font-size:12px}
+#strip{position:relative;overflow:hidden;background:#263039;border-radius:5px;height:28px;margin:6px 0;
+  touch-action:none;cursor:crosshair;user-select:none}
+#strip span{position:absolute;top:0;bottom:0;min-width:2px;pointer-events:none}
+#strip .hidden{background:#884a4b}
+#strip .key{background:#ffb45a}
+#strip .selection{box-shadow:inset 0 0 0 2px #b8e5ff;background:#8bd9ff55}
+#playhead{width:2px;background:white;z-index:1}
+.dot.ball{background:transparent;outline:2px solid #ffbd69;box-shadow:0 0 0 4px #0007;height:15px}
+@media(max-width:880px){#ballOptions{margin-left:0}}
 </style>
 <header id="tools">
-  <h1>Mask correction</h1>
+  <div id="tabs">
+    <h1>Mask correction</h1>
+    <button id="playerTab" aria-pressed="true" hidden>Player</button>
+    <button id="ballTab" aria-pressed="false" hidden>Ball</button>
+  </div>
   <div id="position">
     <label for="frame">Frame</label>
     <button id="prev" aria-label="Previous frame">‹</button>
@@ -40,6 +63,23 @@ input{width:5em;text-align:center;font-variant-numeric:tabular-nums}
     <button id="next" aria-label="Next frame">›</button>
   </div>
 </header>
+<section id="ballPanel" hidden>
+  <div id="ballTools">
+    <button id="place">Place ball</button>
+    <button id="hide">Hide range</button>
+    <button id="reset">Reset range</button>
+    <div id="limits" hidden>
+      <label>From <input id="start" type="number" required></label>
+      <label>Through <input id="end" type="number" required></label>
+    </div>
+    <div id="ballOptions">
+      <label><input type="checkbox" id="adaptive">Adaptive size</label>
+      <label><input type="checkbox" id="occlusion">Hide behind players</label>
+    </div>
+  </div>
+  <div class="strip-label"><span>Drag to select frames</span><span>Orange · placed &nbsp; Red · hidden</span></div>
+  <div id="strip"><span id="playhead"></span></div>
+</section>
 <div class="actions">
   <button id="keep" aria-pressed="true">+ Keep</button>
   <button id="avoid" aria-pressed="false">− Avoid</button>
@@ -56,10 +96,10 @@ input{width:5em;text-align:center;font-variant-numeric:tabular-nums}
   const pair = sil.parentElement, actions = document.querySelector(".actions");
   const message = byId("message"), frame = byId("frame"), first = +line.dataset.first, last = first + frames - 1;
   pair.before(byId("tools"));
-  pair.after(actions, message);
+  pair.after(byId("ballPanel"), actions, message);
   pair.insertAdjacentHTML("beforeend", `
     <section><h2 id="caption">Last build</h2><img id="comparison" hidden alt="Proposed SAM mask"></section>
-    <section><h2>Source overlay · Player {player}</h2><div id="source"></div></section>`);
+    <section><h2 id="overlayTitle">Source overlay · Player {player}</h2><div id="source"></div></section>`);
   const result = byId("comparison"), source = byId("source"), large = byId("large");
   result.before(sil);
   source.append(ovl);
@@ -68,9 +108,32 @@ input{width:5em;text-align:center;font-variant-numeric:tabular-nums}
   const current = () => first + Math.min(frames - 1, Math.floor(sil.currentTime * fps + 0.0001));
   const clicks = [];
   let mode = "keep", token = null, busy = false;
-  const hint = "Pause on a frame. Click the source overlay to keep part of the player or avoid the background.";
+  const playerHint = "Pause on a frame. Click the source overlay to keep part of the player or avoid the background.";
+  const strip = byId("strip"), start = byId("start"), end = byId("end");
+  const adaptive = byId("adaptive"), occlusion = byId("occlusion");
+  const original = sil.getAttribute("src");
+  let state = {ballState}, ball = false, tool = "place", point = null, movie = null;
+  for (const field of [start, end]) { field.min = first; field.max = last; }
+  const validRange = () => start.validity.valid && end.validity.valid && start.valueAsNumber <= end.valueAsNumber;
+  const hint = () => {
+    if (!ball) return playerHint;
+    if (token) return "Check the ball in the silhouette before saving. The source overlay shows the last build.";
+    if (tool !== "place" && !validRange()) return `Choose a range from ${first} to ${last}, earliest frame first.`;
+    if (tool === "reset") return "Reset removes manual placements and hide marks in the selected range.";
+    if (tool === "hide") return "The ball will disappear from the first through the last selected frame.";
+    return point ? `Ball placed on frame ${point.frame}. Preview the clip to check the motion.`
+      : "Click the center of the ball on the source overlay. Size and occlusion settings apply to the whole clip.";
+  };
+  const changed = () => ball
+    ? tool !== "place" || !!point || adaptive.checked !== state.adaptive || occlusion.checked !== state.occlusion
+    : clicks.length > 0;
   function update(text, error = false) {
     const locked = clicks.length > 0 || busy;
+    byId("playerTab").disabled = byId("ballTab").disabled = busy || changed();
+    byId("ballPanel").inert = busy;
+    byId("playhead").style.left = (current() - first + 0.5) / frames * 100 + "%";
+    const mark = source.querySelector(".ball");
+    if (mark) mark.hidden = current() !== point.frame;
     sil.inert = line.parentElement.inert = frame.disabled = locked;
     sil.controls = !locked;
     byId("prev").disabled = locked || current() <= first;
@@ -79,8 +142,8 @@ input{width:5em;text-align:center;font-variant-numeric:tabular-nums}
       byId(name).setAttribute("aria-pressed", name === mode);
       byId(name).disabled = busy;
     }
-    byId("undo").disabled = byId("clear").disabled = busy || !clicks.length;
-    byId("preview").disabled = busy || !clicks.length || !!token;
+    byId("undo").disabled = byId("clear").disabled = busy || !changed();
+    byId("preview").disabled = busy || !changed() || !!token || (tool !== "place" && !validRange());
     byId("save").disabled = busy || !token;
     if (document.activeElement !== frame) frame.value = current();
     if (text) {
@@ -88,33 +151,53 @@ input{width:5em;text-align:center;font-variant-numeric:tabular-nums}
       message.classList.toggle("error", error);
     }
   }
-  function seek(n) {
+  function seek(n, notify = true) {
     sil.pause();
     sil.currentTime = (Math.max(first, Math.min(last, n)) - first + 0.5) / fps;
     frame.value = current();
-    update(hint);
+    update(notify ? hint() : null);
   }
   frame.onchange = () => seek(Math.round(+frame.value));
   byId("prev").onclick = () => seek(current() - 1);
   byId("next").onclick = () => seek(current() + 1);
   sil.addEventListener("timeupdate", () => update());
   for (const name of ["keep", "avoid"]) byId(name).onclick = () => { mode = name; update(); };
+  function changeVideo(src, at) {
+    sil.pause();
+    return new Promise((resolve, reject) => {
+      sil.onloadeddata = () => {
+        sil.onloadeddata = sil.onerror = null;
+        seek(at, false);
+        resolve();
+      };
+      sil.onerror = () => reject(new Error("Could not load the clip."));
+      sil.src = src;
+    });
+  }
   function redraw(text) {
+    if (movie) {
+      const at = current();
+      URL.revokeObjectURL(movie);
+      movie = null;
+      changeVideo(original, at).catch(error => update(error.message, true));
+    }
     token = null;
     if (result.src) URL.revokeObjectURL(result.src);
     result.hidden = true;
     sil.hidden = false;
     byId("caption").textContent = "Last build";
     source.querySelectorAll(".dot").forEach(dot => dot.remove());
-    for (const [kind, x, y] of clicks) {
+    const dots = point ? [["ball", point.x, point.y]] : clicks;
+    for (const [kind, x, y] of dots) {
       const dot = document.createElement("span");
       dot.className = "dot " + kind;
-      dot.textContent = kind === "keep" ? "+" : "−";
+      dot.textContent = kind === "ball" ? "" : kind === "keep" ? "+" : "−";
       dot.style.left = (x + 0.5) / ovl.videoWidth * 100 + "%";
       dot.style.top = (y + 0.5) / ovl.videoHeight * 100 + "%";
       source.append(dot);
     }
-    update(text || (clicks.length ? "Preview your marks or clear them to change frames." : hint));
+    if (ball) drawStrip();
+    update(text || (clicks.length ? "Preview your marks or clear them to change frames." : hint()));
   }
   ovl.onclick = e => {
     if (busy) return;
@@ -123,28 +206,120 @@ input{width:5em;text-align:center;font-variant-numeric:tabular-nums}
     const rect = ovl.getBoundingClientRect();
     const x = Math.floor((e.clientX - rect.left) / rect.width * ovl.videoWidth);
     const y = Math.floor((e.clientY - rect.top) / rect.height * ovl.videoHeight);
+    if (ball) {
+      if (tool !== "place") return update("Choose Place ball to set its center.");
+      point = {frame: current(), x, y};
+      return redraw();
+    }
     const old = clicks.findIndex(([, a, b]) => a === x && b === y);
     if (old >= 0) clicks.splice(old, 1);
     clicks.push([mode, x, y]);
     redraw();
   };
   byId("undo").onclick = () => { clicks.pop(); redraw(); };
-  byId("clear").onclick = () => { clicks.length = 0; redraw(); };
+  function drawStrip() {
+    strip.querySelectorAll("span:not(#playhead)").forEach(node => node.remove());
+    function span(a, b, kind) {
+      a = Math.max(first, a);
+      b = Math.min(last, b);
+      if (a > b) return;
+      const node = document.createElement("span");
+      node.className = kind;
+      node.style.left = (a - first) / frames * 100 + "%";
+      node.style.width = (b - a + 1) / frames * 100 + "%";
+      strip.append(node);
+    }
+    for (const f of state.keys) span(f, f, "key");
+    for (const [a,b] of state.hidden) span(a, b, "hidden");
+    if (tool !== "place" && validRange()) span(start.valueAsNumber, end.valueAsNumber, "selection");
+    else if (point) span(point.frame, point.frame, "selection");
+  }
+  function selectTool(name, a = current(), b = a) {
+    tool = name;
+    point = null;
+    start.value = a;
+    end.value = b;
+    byId("limits").hidden = name === "place";
+    for (const id of ["place", "hide", "reset"]) byId(id).setAttribute("aria-pressed", id === name);
+    redraw();
+  }
+  function clear() {
+    clicks.length = 0;
+    if (state) {
+      adaptive.checked = state.adaptive;
+      occlusion.checked = state.occlusion;
+    }
+    selectTool("place");
+  }
+  function selectTab(useBall) {
+    ball = useBall;
+    byId("playerTab").setAttribute("aria-pressed", !ball);
+    byId("ballTab").setAttribute("aria-pressed", ball);
+    for (const id of ["keep", "avoid", "undo"]) byId(id).hidden = ball;
+    byId("ballPanel").hidden = !ball;
+    byId("overlayTitle").textContent = ball ? "Source overlay · Last build" : "Source overlay · Player {player}";
+    byId("preview").textContent = ball ? "Preview clip" : "Preview mask";
+    clear();
+  }
+  byId("playerTab").hidden = byId("ballTab").hidden = !state;
+  byId("playerTab").onclick = () => selectTab(false);
+  byId("ballTab").onclick = () => state.stale
+    ? update("Run review again to rebuild the changed player mask before editing the ball.", true) : selectTab(true);
+  byId("clear").onclick = clear;
+  for (const id of ["place", "hide", "reset"]) byId(id).onclick = () => {
+    if (tool === "place" || id === "place") selectTool(id);
+    else selectTool(id, start.value, end.value);
+  };
+  for (const field of [adaptive, occlusion, start, end]) field.oninput = () => redraw();
+  const stripFrame = e => {
+    const rect = strip.getBoundingClientRect();
+    return Math.max(first, Math.min(last, first + Math.floor((e.clientX - rect.left) / rect.width * frames)));
+  };
+  let anchor;
+  strip.onpointerdown = e => {
+    if (busy || e.button !== 0) return;
+    sil.pause();
+    strip.setPointerCapture(e.pointerId);
+    anchor = stripFrame(e);
+    selectTool(tool === "reset" ? "reset" : "hide", anchor);
+  };
+  strip.onpointermove = e => {
+    if (!strip.hasPointerCapture(e.pointerId)) return;
+    const at = stripFrame(e);
+    start.value = Math.min(anchor, at);
+    end.value = Math.max(anchor, at);
+    drawStrip();
+  };
+  strip.onpointerup = () => seek(+start.value);
+  function ballRequest() {
+    const base = {kind: "ball", adaptive: adaptive.checked, occlusion: occlusion.checked};
+    if (tool !== "place") return {...base, action: tool, frame: start.valueAsNumber, last: end.valueAsNumber};
+    return point ? {...base, action: "place", ...point} : {...base, action: "settings", frame: current()};
+  }
   result.onclick = () => { large.querySelector("img").src = result.src; large.showModal(); };
   large.onclick = () => large.close();
   async function submit(action) {
     busy = true;
     const saving = action === "save";
-    update(saving ? "Saving the correction…" : "Waiting for the GPU and running SAM. Keep this page open.");
+    sil.pause();
+    update(saving ? "Saving the correction…" : ball ? "Rendering the clip from cached masks…"
+      : "Waiting for the GPU and running SAM. Keep this page open.");
     try {
-      const body = saving ? {token} : {frame: current(), clicks};
+      const body = saving ? {token} : ball ? ballRequest() : {frame: current(), clicks};
       const response = await fetch(action, {
         method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
       });
       if (!response.ok) throw new Error(await response.text());
       if (saving) {
-        clicks.length = 0;
-        redraw("Saved to the manifest. The videos show the last build. Run review again to rebuild.");
+        state = await response.json();
+        clear();
+        update("Saved to the manifest. The videos show the last build. Run review again to rebuild.");
+      } else if (ball) {
+        movie = URL.createObjectURL(await response.blob());
+        await changeVideo(movie, body.frame);
+        token = response.headers.get("X-Preview");
+        byId("caption").textContent = "Ball preview · Play to check motion";
+        update(hint());
       } else {
         result.src = URL.createObjectURL(await response.blob());
         await result.decode();
@@ -163,6 +338,6 @@ input{width:5em;text-align:center;font-variant-numeric:tabular-nums}
   }
   byId("preview").onclick = () => submit("preview");
   byId("save").onclick = () => submit("save");
-  update(hint);
+  update(hint());
 })();
 </script>

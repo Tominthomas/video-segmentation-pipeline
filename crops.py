@@ -104,7 +104,7 @@ def tile(
         track, show = ball
         x, y = track.xy[frame]
         if not np.isnan(x):
-            cx, cy, r = MARGIN + (x - x0) * scale, MARGIN + (y - y0) * scale, (track.radius + 3) * scale
+            cx, cy, r = MARGIN + (x - x0) * scale, MARGIN + (y - y0) * scale, (track.radius[frame] + 3) * scale
             color = SOURCE_COLORS[track.source[frame]] if show[frame] else HIDDEN_COLOR
             pen.ellipse((cx - r, cy - r, cx + r, cy + r), outline=color, width=2)
     return canvas
@@ -180,7 +180,7 @@ def main() -> None:
         kinds, masks = load(Path(spec["masks"]))
         if "ball" in kinds:
             with np.errstate(divide="ignore", invalid="ignore"):
-                track = ball_track(kinds, masks, spec["ball_keys"])
+                track = ball_track(kinds, masks, spec)
             ball = track, track.shown()
     frames = sorted(set(spec["frames"]))
     save_sheet([tile(image, frame, box, ball, font) for frame, image in frames_at(clip, frames).items()], out)
