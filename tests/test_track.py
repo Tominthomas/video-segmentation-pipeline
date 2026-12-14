@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -69,6 +69,16 @@ class FrameFeatures(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("sam2"), "track imports the pinned SAM predictor")
 class CorrectionWindow(unittest.TestCase):
+    def test_top_edge_label_stays_visible_and_clear_of_the_raised_hand(self):
+        mask = np.zeros((360, 640), bool)
+        mask[:190, 434:490] = True
+        tile = Image.new("RGB", (640, 360))
+        track.label_above(ImageDraw.Draw(tile), mask, "0 player", ImageFont.load_default(40), "white", 14, 3)
+        box = tile.getbbox()
+        assert box
+        self.assertGreater(box[1], 0)
+        self.assertLess(box[2], 434)
+
     def test_a_coarse_window_still_shows_a_loss_between_the_requested_frames(self):
         objects = [{"kind": "player", "prompts": [{"frame": 0, "points": [[64, 64]], "avoid": []}]}]
         state = {"num_frames": 4, "video_width": 640, "video_height": 360}

@@ -235,8 +235,15 @@ def label_above(draw: ImageDraw.ImageDraw, mask: np.ndarray, text: str, font, co
     ys, xs = np.nonzero(mask)
     if not len(xs):
         return False
-    at = (int(xs.mean()), int(ys.min()) - lift)
-    draw.text(at, text, font=font, fill=color, stroke_width=stroke, stroke_fill="black", anchor="mm")
+    x, y = int(xs.mean()), int(ys.min()) - lift
+    left, top, right, _ = draw.textbbox((0, 0), text, font=font, anchor="mm", stroke_width=stroke)
+    width = mask.shape[1]
+    if y + top < 0:
+        # A hand can reach the top of the frame. Label beside the player so his fingers stay visible.
+        y = lift - top
+        x = int(xs.min()) - right - lift if x > width // 2 else int(xs.max()) - left + lift
+    x = min(max(x, -left), width - right)
+    draw.text((x, y), text, font=font, fill=color, stroke_width=stroke, stroke_fill="black", anchor="mm")
     return True
 
 
