@@ -31,6 +31,7 @@ A manifest is a JSON array of clip entries. `clips.py` reads it with `--manifest
 | `follow` | string | `"action"` | What the crop follows. `"action"` keeps every player and the hoop in frame. `"ball"` follows the ball. `"holder"` follows the player with the ball and widens at the release to keep the shooter, the ball and the hoop. `"full"` shows the whole frame, pillarboxed to 16:9. |
 | `zoom` | number | 2 | For `"ball"` and `"holder"`, the window is 1/`zoom` of the frame's width. |
 | `shape` | string | `"auto"` | How the mystery player is drawn: `"matte"`, `"detail"`, `"sam"`, or `"auto"` to pick by his size. [docs/SPEC.md](SPEC.md#python-clip-pipeline) explains each. |
+| `motion_repairs` | array of ints | `[]` | [Repair](SPEC.md#motion-repair) isolated gaps in one mystery player's silhouette, for example `[77, 84, 192]`. Use clip frame numbers even after trimming. Each repaired frame must be in the render, with the player visible one frame before and after it in the source clip. Duplicate and consecutive frames are refused. |
 | `ball` | string | `"white"` | With a mystery player, the ball draws in his white. `"orange"` keeps it orange. |
 | `ball_edge` | number | 0 | A dark edge this many pixels wide, at 720 tall, where the ball overlaps the mystery player. |
 | `ball_keys` | array of `[frame, x, y]` | `[]` | Ball positions placed by hand where SAM loses it. `clips.py crops` reads them off a gridded zoom. |

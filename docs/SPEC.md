@@ -15,8 +15,8 @@ The measurements below name clips by a short slug and players by letter. Player 
 | `masks.npz` | `track.py`, SAM 2.1 large, under the SAM slot | `clip.mp4` and each object's prompts |
 | `matte.npz` | `matte.py`, MatAnyone 2, under the SAM slot | `source.mp4` and the mystery player's masks |
 | `detail.npz` | `detail.py`, SAM 2.1 large, under the SAM slot | `source.mp4`, the players' masks and his detail refines |
-| `qc.json` | `qc.py` | `masks.npz` and `matte.npz` or `detail.npz` |
-| `silhouette.mp4` | `silhouette.py` streaming to ffmpeg | `masks.npz`, `matte.npz` or `detail.npz`, and the render spec |
+| `qc.json` | `qc.py` | `masks.npz`, prompt frames, trim and any `matte.npz` or `detail.npz` |
+| `silhouette.mp4` | `silhouette.py` streaming to ffmpeg | `masks.npz`, `matte.npz` or `detail.npz`, the render spec and, for motion repairs, `clip.mp4` |
 
 `matte.npz` and `detail.npz` hold only the model's output and the crop it ran on. Every rule that turns them into his layer, picks the frames that fall back to `masks.npz`, or flags them in QC runs at render time, so tuning one re-renders in seconds and never re-runs the model. Their recipes take `model_code` in `clips.py`, a hash of the code the step's entry point reaches in the checkout's own modules, with docstrings and comments left out, in place of the scripts' text. A change the step reaches re-runs the model with no version to bump. A rule beside it in the same file that the step never reaches does not. The hash errs toward a re-run: a reached module's other top-level statements count, a plain or star import of a module beside it counts all of that module, and a reached class counts its header and dunder methods. `qc.json` and `silhouette.mp4` take the text of `matte.py` and `detail.py`, which hold those rules. The hash is of `ast.unparse` output, so a Python upgrade that changes how that writes code re-runs every model once.
 
@@ -112,6 +112,18 @@ A refine changes its object's cache key, so `build` tracks that object again ove
 | `ray-allen-2013-finals-g6-corner-three-replay`, frames 50 to 80, refine at 60 | 55.1 s (51.8 to 55.2) | 14.6 s (14.5 to 14.7) | median 0.986, min 0.961 |
 
 Loading SAM and the clip adds 1.7 to 5.2 s to either. The window costs about 0.5 s a frame, the same rate as a full track, so it saves in proportion to the frames it skips. End to end, `clips.py window` took 17.4 to 20.7 s when the SAM slot was free. Repeated runs gave identical masks, and `masks.npz`, the object caches and `build.json` hashed the same before and after.
+
+### Checking corrections
+
+`preview` compares the mystery player's prompted frames against his last built SAM masks. `window` compares every frame it tracks for him. Pink shows lost pixels and cyan shows additions. Losing at least 5% of the old mask prints `CHECK` and adds that frame to the window sheet even if the requested step skips it. A full rebuild of `masks.npz` reports the same losses across the whole track. Gains elsewhere cannot cancel losses. A window has less tracking history and a correction may intentionally remove pixels, so the warning asks for a look.
+
+`build.json` remembers the player's object index, object cache name, clip recipe and mask recipe. Comparisons read that one object cache and skip stale footage, a changed mystery index or a cache that now belongs to another object. For older builds the ordered mask recipe hash can identify the previous cache when only the mystery player's prompts changed. If it cannot, build once before editing to establish the baseline.
+
+### Raw mask dips
+
+`qc.py` looks for a loss of area over one or two frames between two larger masks of the mystery player. Both neighbors must be visible and average over 1,000 pixels. Each affected frame must fall more than 20% below that average. On a single prompted frame, a drop of more than 5% below the average also flags even if one neighbor is smaller. A player moving toward the camera can lose a shoe while his mask grows. The flag reports the largest share lost and uses clip frame numbers, limited to the render.
+
+These are review thresholds. An occlusion can trigger them, and the final shape may already have fixed a dip in the raw masks. A two-frame gap needs a prompt or a different shape. Review the source and the final silhouette before repairing an isolated loss.
 
 ### Matting
 
@@ -270,6 +282,16 @@ On 2026-12-14 the M4 rebuilt the public replay (198 frames, 11 objects, full fra
 
 Two clips with cached detail passes timed just the render and encode, one run per version on each clip. A 189-frame full view fell from 86.7 s to 19.0 s and a 184-frame crop following the ball handler from 28.2 s to 11.5 s. Both pairs produced identical MP4 bytes.
 
+### Motion repair
+
+`track.motion_repairs` lists individual clip frames to fill at render time. Each must be in the render, with the mystery player visible in both adjacent clip frames. A duplicate or adjacent repair would reuse a suspect neighbor, so the build refuses it. The list defaults to empty.
+
+`motion.py` reads the two neighboring RGB frames from `clip.mp4` and crops to the union of the player's boxes with 48 pixels of padding. OpenCV's DIS optical flow estimates motion in both directions. Warping each mask's signed distance to its edge halfway along that motion and averaging the two gives an estimate of the missing shape. A camera flash on the broken frame itself cannot affect the flow.
+
+The masks come from the selected SAM, matte or detail layer at clip size. Outside a trim, or when a layer falls back, the tracked SAM mask supplies the shape. Only missing pixels unclaimed by another player are eligible. The render adds them to the player's layer in the original crop. Ball tracking, camera planning, the overlay of raw masks and QC keep their original inputs. Changing the list rebuilds the silhouette and contact sheet from the cache. The repair code, frame reader, OpenCV pin and clip recipe are inputs to a repaired render only.
+
+On the public replay, frames 77, 84 and 192 lost a raised arm and shoes during a flash, part of a shoe and part of a lower leg. All three triggered the raw check. Repairing those frames added 14,513, 2,479 and 1,888 mask pixels. Motion estimates can overextend a limb in fast action. Check the result against its neighbors and remove a repair that makes it worse.
+
 ### Encoding
 
 `silhouette.mp4` uses the shared `ENCODE` in `clips.py`: libx264, preset medium, CRF 20, yuv420p and a keyframe every 15 frames. A test on 2026-11-14 tried to use the unused byte budget for sharper edges. It did not change the encode. Every library render would fit the limit at CRF 16, but a 20-second render, the longest a clip is planned to run, has no budget to spare.
@@ -294,7 +316,7 @@ A sharper encode needs a per-render byte budget first, such as a CRF chosen from
 
 ### Temporal smoothing
 
-`silhouette.py` draws each layer from that frame's mask or pass alone, so SAM's frame-to-frame jitter at an edge shows. Smoothing each layer's coverage over time at render was tried on 2026-11-14 and not built. No variant removed enough jitter to be worth the tears it puts in fast-moving limbs.
+Without an explicit motion repair, `silhouette.py` draws each layer from that frame's mask or pass alone, so SAM's frame-to-frame jitter at an edge shows. Smoothing each layer's coverage over time at render was tried on 2026-11-14 and not built. No variant removed enough jitter to be worth the tears it puts in fast-moving limbs.
 
 **Measure.** Each layer's coverage is taken over the frames the viewer sees, each frame in its own crop window. Wobble is the coverage that moves out and comes back within 6 frames (0.2 s): the sum of the frame-to-frame changes over the window, less the net change across it, per pixel of edge. A one-frame and a two-frame wobble count the same. A part that crosses a pixel and leaves it within 0.2 s counts too, so a thin limb in steady motion scores as wobble, and a filter that deletes it scores as removing wobble. So each share removed below is a drop in this wobble measure, not a share of the jitter. On synthetic discs, a disc in steady motion scores 0.05 px a frame, and 1 px of jitter in its radius raises that to 0.18. Each variant was also checked for the area it adds or cuts more than 2 px from that frame's own shape, and for how much it softens the edge. A first count of one-frame reversals alone was dropped, because a 3-frame median removes most of them by design: 0.57 to 0.05 px on a 12-frame stretch of `den-handles`.
 
@@ -323,6 +345,7 @@ The 2 px bound keeps 29 to 54% of the plain median's gain. The measure can't say
 | `ruff` (brew) | 0.17.4 | lint and format |
 | `ty` (brew) | 0.0.100 | type check |
 | numpy, Pillow (SAM venv) | 2.5.4, 13.0.0 | every script |
+| opencv-python-headless (optional in SAM venv) | 5.0.0.93 | motion repair only |
 | torch, torchvision, SAM 2.1 (SAM venv, see [README.md](../README.md#install-sam)) | 2.15.0, 0.29.2, commit `2b90b9f`, all in `sam-requirements.txt` | `track.py`, `detail.py`, `propose.py` |
 | MatAnyone 2 (own venv, see [Matting](#matting)) | commit `0079197`, weights sha256 `5e9821e4…5914` | the mystery player's matte. S-Lab License 1.0, non-commercial use only. |
 

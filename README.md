@@ -93,6 +93,18 @@ If a mask drifts, add a `refine` to the object. A refine changes the object's ca
 
 Replay angles make better clues than the wide broadcast shot. The player is bigger and there is no score bug.
 
+## Check and repair a player mask
+
+1. Run `python3 clips.py review --manifest FILE <id>`. A `raw mask dip` marks a sudden loss of the mystery player's area. Check the silhouette against the source and the frames on either side. A defender crossing in front of him can cause a real dip.
+2. For one broken frame between two good ones, add its clip frame number to `track.motion_repairs`. For example, the public replay takes `"motion_repairs": [77, 84, 192]`. Run `review` again. The crop and tracked masks stay put, so removing an entry undoes the repair without another model run. The raw flag stays visible for comparison.
+3. For a longer loss or a wrong player, change the SAM prompts and run `preview` or `window` before rebuilding. Pink marks pixels lost from the last build, cyan marks additions. Check the whole body, especially when a `CHECK` warning appears. Keep the objects in the same order for the comparison.
+
+Only motion repair needs OpenCV. Install it once in the shared SAM venv with this command.
+
+```sh
+~/.local/share/bagwork/sam/venv/bin/python -m pip install --no-deps opencv-python-headless==5.0.0.93
+```
+
 ## Find your way around
 
 | File | Job |
@@ -102,6 +114,8 @@ Replay angles make better clues than the wide broadcast shot. The player is bigg
 | `matte.py` | mattes the player to guess with MatAnyone 2 on a crop of the full-resolution source |
 | `detail.py` | runs SAM 2.1 again on a zoomed crop that follows the player to guess |
 | `silhouette.py` | plans the crop and draws each frame from the masks |
+| `motion.py` | fills selected holes from the player's motion between the two neighboring frames |
+| `corrections.py` | compares a changed player mask with the last build |
 | `qc.py` | flags the frames where a mask looks wrong, and a matte or detail pass that struggled, in `qc.json` |
 | `review.py` | writes `review.html`, an overlay with the QC flags |
 | `propose.py`, `crops.py` | draw the numbered boxes and gridded zooms used to pick prompts |

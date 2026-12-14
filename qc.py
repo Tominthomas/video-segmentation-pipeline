@@ -1,8 +1,8 @@
 """Flag frame ranges where tracked masks look wrong, so a review starts at the suspect frames.
 
-Run by clips.py with the SAM venv's python:  python qc.py <masks.npz> <mystery> <qc.json> [shape]
-[shape] is the clip's matte.npz or detail.npz, whichever draws the mystery player.
-<mystery> is a JSON list of the objects the manifest marks as the mystery player.
+Run by clips.py with the SAM venv's python:  python qc.py <masks.npz> <spec> <qc.json> [shape]
+[shape] is the clip's matte.npz or detail.npz, whichever draws the mystery player. The JSON spec gives the
+mystery indices, their prompt frames and the render span. A list of mystery indices alone still works.
 qc.json holds {"flags": [{"check", "objects", "frames": [first, last], "worst"}]}, one entry per run of
 consecutive flagged frames. Sizes are measured against the median player height, so the checks hold at any zoom.
 A clip without exactly one mystery player gets one "mystery count" flag over every frame. So does an object
@@ -46,6 +46,10 @@ MATTE_FALLBACK = 0.05
 DISAGREE = 0.45
 SPECKLED = 0.03
 CEDED = 0.08
+# A click can fix a shoe and cost a hand. Look more closely on the frame SAM was prompted on.
+AREA_DIP = 0.20
+PROMPT_DIP = 0.05
+MIN_NEIGHBOR_AREA = 1000
 
 
 def missing(area: np.ndarray, box: np.ndarray, frame_w: int, frame_h: int) -> np.ndarray:
@@ -86,7 +90,36 @@ def flagged(check: str, objects: list[int], bad: np.ndarray, values: np.ndarray,
     ]
 
 
-def flags(kinds: list[str], masks: np.ndarray, mystery: list[int]) -> list[dict]:
+def mask_dips(area: np.ndarray, player: int, prompts: list[int], frames: list[int] | None) -> list[dict]:
+    """Short losses against two visible neighbors. Trim limits the report, not the evidence on either side."""
+    first, end = frames or (0, len(area))
+    drop = np.zeros(len(area))
+    for length in (1, 2):
+        start = np.arange(1, len(area) - length)
+        left, right = area[start - 1], area[start + length]
+        expected = (left + right) / 2
+        visible = (left > 0) & (right > 0) & (expected > MIN_NEIGHBOR_AREA)
+        # A sustained step in area need not be a dropout. Both frames of a pair must dip and recover.
+        peak = np.maximum(area[start], area[start + length - 1])
+        bad = (peak < np.minimum(left, right)) & (peak < (1 - AREA_DIP) * expected)
+        if length == 1:
+            # A click can cost a limb even as a player rushing toward the camera gets bigger.
+            bad |= np.isin(start, prompts) & (peak < (1 - PROMPT_DIP) * expected)
+        for offset in range(length):
+            index = start[visible & bad] + offset
+            loss = 1 - area[index] / expected[visible & bad]
+            drop[index] = np.maximum(drop[index], loss)
+    drop[:first] = drop[end:] = 0
+    return flagged("raw mask dip", [player], drop > 0, drop, np.max, 1)
+
+
+def flags(
+    kinds: list[str],
+    masks: np.ndarray,
+    mystery: list[int],
+    prompts: list[int] | None = None,
+    frames: list[int] | None = None,
+) -> list[dict]:
     """Every flagged run of frames in the [frame, object, h, w] masks, by check and object."""
     stats = [shapes(masks[:, i]) for i in range(len(kinds))]
     players = [i for i, kind in enumerate(kinds) if kind == "player"]
@@ -100,6 +133,8 @@ def flags(kinds: list[str], masks: np.ndarray, mystery: list[int]) -> list[dict]
 
     if len(mystery) != 1:
         flag("mystery count", mystery, every, np.full(len(masks), len(mystery)), np.max, 1)
+    elif mystery[0] in players:
+        found.extend(mask_dips(stats[mystery[0]][0], mystery[0], prompts or [], frames))
     if not measurable:
         flag("no player height", players, every, np.zeros(len(masks)), np.max, 1)
 
@@ -177,11 +212,14 @@ def detail_flags(detail: Detail, kinds: list[str], masks: np.ndarray, mystery: i
 
 
 def main() -> None:
-    masks_path, mystery, out = Path(sys.argv[1]), json.loads(sys.argv[2]), Path(sys.argv[3])
+    masks_path, spec, out = Path(sys.argv[1]), json.loads(sys.argv[2]), Path(sys.argv[3])
+    if isinstance(spec, list):
+        spec = {"mystery": spec}
+    mystery = spec["mystery"]
     kinds, masks = load(masks_path)
     # Absent objects make NaN boxes and zero areas, which the comparisons already treat as not flagged.
     with np.errstate(divide="ignore", invalid="ignore"):
-        found = flags(kinds, masks, mystery)
+        found = flags(kinds, masks, mystery, spec.get("prompts"), spec.get("frames"))
     shape = Path(sys.argv[4]) if len(sys.argv) > 4 else None
     if shape and shape.name == "matte.npz":
         found += [{**f, "objects": mystery} for f in matte_flags(Matte.load(shape), masks[:, mystery[0]])]

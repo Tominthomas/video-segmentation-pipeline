@@ -30,6 +30,7 @@ from PIL import Image, ImageDraw, ImageFont
 from sam2.sam2_video_predictor import SAM2VideoPredictor
 
 from clips import MIN_FREE, free_memory
+from corrections import WARN_LOSS, loss, mark, previous, warn_losses
 from silhouette import TINTS, load
 
 # Large over small: docs/SPEC.md#tracking-model. detail.py tracks with the same model.
@@ -250,7 +251,14 @@ def draw_prompt(draw: ImageDraw.ImageDraw, prompt: dict, name: str, color, font)
     draw.text((at[0], at[1] - 4), name, font=font, fill=color, stroke_width=2, stroke_fill="black", anchor="lb")
 
 
-def preview(predictor: SAM2VideoPredictor, state: dict, objects: list[dict], frames: Path, out_dir: Path) -> None:
+def preview(
+    predictor: SAM2VideoPredictor,
+    state: dict,
+    objects: list[dict],
+    frames: Path,
+    out_dir: Path,
+    compare: dict | None = None,
+) -> None:
     """Write one PNG per prompted frame: the dimmed source frame with each object's mask tinted and labeled.
 
     Each mask and each prompt is labeled with the object's index in the manifest and its kind, refines with their
@@ -270,6 +278,10 @@ def preview(predictor: SAM2VideoPredictor, state: dict, objects: list[dict], fra
         for i, obj in enumerate(objects)
         if Path(obj["cache"]).exists()
     }
+    player = compare["player"] if compare else None
+    shape = (state["num_frames"], len(objects), state["video_height"], state["video_width"])
+    requested = (p["frame"] for p in objects[player]["prompts"]) if player is not None else []
+    baseline = dict(previous(compare, objects, requested, shape)) if compare else {}
     out_dir.mkdir(parents=True, exist_ok=True)
     font = ImageFont.load_default(size=28)
     small = ImageFont.load_default(size=18)
@@ -282,6 +294,8 @@ def preview(predictor: SAM2VideoPredictor, state: dict, objects: list[dict], fra
         for i, mask in masks.items():
             image[mask] = image[mask] * 0.3 + np.asarray(TINTS[i % len(TINTS)]) * 0.7
         canvas = Image.fromarray(image.astype(np.uint8))
+        if player is not None and frame in baseline:
+            mark(canvas, baseline[frame], masks[player], frame, player, font)
         draw = ImageDraw.Draw(canvas)
         draw.text((12, 8), f"frame {frame}", font=font, fill="white", stroke_width=3, stroke_fill="black")
         for j, mask in faint.items():
@@ -305,7 +319,13 @@ def preview(predictor: SAM2VideoPredictor, state: dict, objects: list[dict], fra
 
 
 def window(
-    predictor: SAM2VideoPredictor, state: dict, objects: list[dict], spec: dict, frames: Path, out: Path
+    predictor: SAM2VideoPredictor,
+    state: dict,
+    objects: list[dict],
+    spec: dict,
+    frames: Path,
+    out: Path,
+    compare: dict | None = None,
 ) -> None:
     """Track the window's objects over the span of its frames and write a sheet of those frames to out.
 
@@ -327,6 +347,12 @@ def window(
         tracked.update(zip(group, propagate(predictor, state, [objects[i] for i in group], span), strict=True))
     seconds = time.monotonic() - started
     print(f"  tracked {len(chosen)} objects over frames {span.start}-{span.stop - 1} in {seconds:.1f}s")
+    player = compare["player"] if compare else None
+    shape = (state["num_frames"], len(objects), state["video_height"], state["video_width"])
+    baseline = dict(previous(compare, objects, span, shape)) if compare and player in chosen else {}
+    # A coarse step must not skip a frame where the refine cut away part of the player.
+    losses = {f for f, old in baseline.items() if loss(old, tracked[player][f - span.start]) >= WARN_LOSS}
+    listed = sorted(set(listed) | losses)
     font = ImageFont.load_default(size=40)
     small = ImageFont.load_default(size=24)
     tiles = []
@@ -336,6 +362,8 @@ def window(
         for i, mask in masks.items():
             image[mask] = image[mask] * 0.3 + np.asarray(TINTS[i % len(TINTS)]) * 0.7
         canvas = Image.fromarray(image.astype(np.uint8))
+        if player is not None and frame in baseline:
+            mark(canvas, baseline[frame], masks[player], frame, player, small)
         draw = ImageDraw.Draw(canvas)
         draw.text((12, 8), f"frame {frame}", font=font, fill="white", stroke_width=3, stroke_fill="black")
         for i, mask in masks.items():
@@ -361,11 +389,11 @@ def main() -> None:
     objects = spec["objects"]
     if mode == "--preview":
         with session(clip, offload_state=False) as (predictor, state, frames):
-            preview(predictor, state, objects, frames, out)
+            preview(predictor, state, objects, frames, out, spec.get("compare"))
         return
     if mode == "--window":
         with session(clip, offload_state=False) as (predictor, state, frames):
-            window(predictor, state, objects, spec["window"], frames, out)
+            window(predictor, state, objects, spec["window"], frames, out, spec.get("compare"))
         return
     missing = [obj for obj in objects if not Path(obj["cache"]).exists()]
     if missing:
@@ -379,6 +407,8 @@ def main() -> None:
     kinds = [obj["kind"] for obj in objects]
     for kind, share in zip(kinds, masks.reshape(*masks.shape[:2], -1).any(axis=2).mean(axis=0), strict=True):
         print(f"  {kind}: visible in {share:.0%} of frames")
+    if compare := spec.get("compare"):
+        warn_losses(compare, objects, masks)
     save(out, masks, kinds=np.asarray(kinds))
 
 

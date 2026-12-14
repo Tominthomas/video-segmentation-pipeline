@@ -637,7 +637,48 @@ def output_size(
     return canvas, inner, scale
 
 
-def draw_frames(kinds: list[str], masks: np.ndarray, render: dict) -> Iterator[Image.Image]:
+def motion_patches(
+    clip: Path | None, render: dict, kinds: list[str], masks: np.ndarray, shaped: Shape | None
+) -> dict[int, np.ndarray]:
+    """Estimate additions in clip coordinates after planning the crop from the original masks."""
+    if not (repairs := render.get("motion_repairs")):
+        return {}
+    from motion import additions  # noqa: PLC0415
+
+    mystery = render.get("mystery", [])
+    if clip is None or len(mystery) != 1 or kinds[mystery[0]] != "player":
+        sys.exit("motion_repairs needs clip.mp4 and one mystery player")
+    first, end = render.get("frames", (0, len(masks)))
+    for f in repairs:
+        if not first <= f < end or not 0 < f < len(masks) - 1:
+            sys.exit(f"motion repair frame {f} must be in the render with both neighbors in the clip")
+    return additions(clip, repairs, kinds, masks, mystery[0], shaped)
+
+
+def player_layer(
+    frame: int,
+    player: int,
+    kinds: list[str],
+    masks: np.ndarray,
+    shaped: Shape | None,
+    patch: np.ndarray | None,
+    box: tuple[int, int, int, int],
+    size: tuple[int, int],
+    blur: float,
+) -> np.ndarray | None:
+    """His chosen coverage plus the repair, or None to draw the unmodified SAM mask as usual."""
+    his = masks[player]
+    alpha = shaped.layer(frame, his, others_of(kinds, masks, player), box, size) if shaped else None
+    if patch is None:
+        return alpha
+    x, y, right, bottom = box
+    window = np.s_[y:bottom, x:right]
+    if alpha is None:
+        return smooth_edges(his[window] | patch[window], size, blur)
+    return np.maximum(alpha, smooth_edges(patch[window], size, blur))
+
+
+def draw_frames(kinds: list[str], masks: np.ndarray, render: dict, clip: Path | None = None) -> Iterator[Image.Image]:
     """Plan the crop over the clip and yield the requested RGB frames. Ball fixes edit masks in place."""
     with np.errstate(divide="ignore", invalid="ignore"):
         track = fill_ball_masks(kinds, masks, render.get("ball_keys", []))
@@ -649,6 +690,7 @@ def draw_frames(kinds: list[str], masks: np.ndarray, render: dict) -> Iterator[I
     left = (canvas[0] - inner[0]) // 2
     first, end = render.get("frames", (0, len(crops)))
     mystery = render.get("mystery", [])
+    patches = motion_patches(clip, render, kinds, masks, shaped)
     ball = render.get("ball", "white")
     if ball not in BALLS:
         sys.exit(f'"ball" must be one of {", ".join(BALLS)}, not {ball!r}')
@@ -663,9 +705,18 @@ def draw_frames(kinds: list[str], masks: np.ndarray, render: dict) -> Iterator[I
         him = None
         for i, color in order:
             alpha = None
-            if shaped and i in mystery:
-                others = others_of(kinds, masks[frame], i)
-                alpha = shaped.layer(frame, masks[frame, i], others, (x, y, x + cw, y + ch), inner)
+            if i in mystery and (shaped or frame in patches):
+                alpha = player_layer(
+                    frame,
+                    i,
+                    kinds,
+                    masks[frame],
+                    shaped,
+                    patches.get(frame),
+                    (x, y, x + cw, y + ch),
+                    inner,
+                    EDGE_BLUR * scale,
+                )
             if alpha is None:
                 mask = masks[frame, i, y : y + ch, x : x + cw]
                 # Resizing needs the original sampling grid. The gap and edge need both full coverage maps.
@@ -723,7 +774,7 @@ def encode(frames: Iterator[Image.Image], out: Path) -> None:
 def main() -> None:
     video = sys.argv[1] == "--encode"
     masks, render, out = map(Path, sys.argv[2:] if video else sys.argv[1:])
-    frames = draw_frames(*load(masks), json.loads(render.read_text()))
+    frames = draw_frames(*load(masks), json.loads(render.read_text()), masks.with_name("clip.mp4"))
     if video:
         encode(frames, out)
     else:

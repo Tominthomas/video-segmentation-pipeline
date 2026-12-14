@@ -1,8 +1,14 @@
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
 from unittest import mock
+
+import numpy as np
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -12,6 +18,7 @@ if find_spec("sam2"):
     from sam2.sam2_video_predictor import SAM2VideoPredictor
 
     import track
+    from corrections import ADDED, LOST
 
 
 @unittest.skipUnless(find_spec("sam2"), "the pinned SAM predictor is installed in the local SAM venv")
@@ -58,3 +65,30 @@ class FrameFeatures(unittest.TestCase):
             cache.remember(state)
         self.assertEqual(predictor.encoded, [0, 1, 2, 3, 2])
         self.assertIs(cache.frames[0][1]["vision_pos_enc"], cache.frames[1][1]["vision_pos_enc"])
+
+
+@unittest.skipUnless(find_spec("sam2"), "track imports the pinned SAM predictor")
+class CorrectionWindow(unittest.TestCase):
+    def test_a_coarse_window_still_shows_a_loss_between_the_requested_frames(self):
+        objects = [{"kind": "player", "prompts": [{"frame": 0, "points": [[64, 64]], "avoid": []}]}]
+        state = {"num_frames": 4, "video_width": 640, "video_height": 360}
+        spec = {"objects": [0], "frames": [1, 3]}
+        before = np.zeros((360, 640), bool)
+        before[80:280, 200:300] = True
+        tracked = np.stack([before, np.roll(before, 25, axis=1), before])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(track, "propagate", return_value=[tracked]),
+            mock.patch.object(track, "previous", return_value=[(2, before)]),
+            contextlib.redirect_stdout(io.StringIO()) as log,
+        ):
+            folder = Path(tmp)
+            for frame in (1, 2, 3):
+                Image.new("RGB", (640, 360)).save(folder / f"{frame:05d}.jpg")
+            out = folder / "window.png"
+            track.window(mock.Mock(), state, objects, spec, folder, out, {"player": 0})
+            self.assertIn("frame 2: CHECK object 0", log.getvalue())
+            with Image.open(out) as sheet:
+                self.assertEqual(sheet.width, 3 * track.TILE)
+                self.assertEqual(sheet.getpixel((track.TILE + 210, 120)), LOST)
+                self.assertEqual(sheet.getpixel((track.TILE + 310, 120)), ADDED)

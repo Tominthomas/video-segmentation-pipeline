@@ -218,6 +218,10 @@ def probe(path: Path) -> dict:
     return json.loads(out)
 
 
+def recipe_key(recipe: list) -> str:
+    return hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
+
+
 class Artifacts:
     """Rebuilds an output only when its recipe changed.
 
@@ -231,7 +235,7 @@ class Artifacts:
 
     def make(self, name: str, recipe: list, build) -> Path:
         target = self.folder / name
-        recipe_hash = hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
+        recipe_hash = recipe_key(recipe)
         if target.exists() and self.ledger.get(name) == recipe_hash:
             return target
         tmp = target.with_name(f".tmp-{target.name}")
@@ -497,16 +501,22 @@ def track_objects(spec: dict, folder: Path, clip_recipe_hash: str) -> list[dict]
     return objects
 
 
+def mask_recipe(objects: list[dict]) -> list[list[str]]:
+    """The ordered cache files that made masks.npz."""
+    return [[obj["kind"], Path(obj["cache"]).name] for obj in objects]
+
+
 def track_masks(clip: Clip, art: Artifacts, video: Path, objects: list[dict], out: Path) -> None:
     """Run track.py under the SAM slot when an object needs tracking, and record what the run cost in build.json."""
     # Fail before queueing for the slot; venv_step checks again once the slot is held.
     sam_python(clip)
     missing = sum(not Path(obj["cache"]).exists() for obj in objects)
+    spec = {"objects": objects, "compare": comparison(clip, art, video, objects)}
     log = art.folder / "track.log"
     # A fresh log per masks build, so the last run's progress never reads as this one's.
     if not missing:
         log.write_text(f"{time.strftime('%X')} all {len(objects)} objects cached, nothing to track\n")
-        venv_step(clip, TRACK, video, {"objects": objects}, out)
+        venv_step(clip, TRACK, video, spec, out)
         return
     log.write_text(f"{time.strftime('%X')} queued, waiting for the SAM slot\n")
     print(f"  tracking {missing} of {len(objects)} objects, progress in {log}", flush=True)
@@ -514,7 +524,7 @@ def track_masks(clip: Clip, art: Artifacts, video: Path, objects: list[dict], ou
         with log.open("a") as f:
             f.write(f"{time.strftime('%X')} slot acquired, loading SAM for {missing} of {len(objects)} objects\n")
         started = time.monotonic()
-        venv_step(clip, TRACK, video, {"objects": objects}, out, log, slot=slot)
+        venv_step(clip, TRACK, video, spec, out, log, slot=slot)
     seconds = round(time.monotonic() - started, 1)
     with log.open("a") as f:
         f.write(f"{time.strftime('%X')} finished tracking in {seconds}s\n")
@@ -774,6 +784,14 @@ def render_spec(clip: Clip, spec: dict, seconds: float) -> dict:
     """What silhouette.py renders: the track spec without its prompts, the mystery players, and any trim as frames."""
     render = {k: v for k, v in spec.items() if k not in TRACK_KEYS}
     render["mystery"] = [i for i, obj in enumerate(spec["objects"]) if obj.get("mystery")]
+    repairs = render.get("motion_repairs", [])
+    if not isinstance(repairs, list) or any(type(f) is not int or f < 1 for f in repairs):
+        sys.exit(f"{clip.id}: motion_repairs needs a list of positive frame numbers")
+    if repairs:
+        if len(render["mystery"]) != 1 or spec["objects"][render["mystery"][0]]["kind"] != "player":
+            sys.exit(f"{clip.id}: motion_repairs needs one mystery player")
+        if any(b - a < 2 for a, b in pairwise(sorted(repairs))):
+            sys.exit(f"{clip.id}: motion_repairs needs isolated frames, with no duplicates or adjacent frames")
     # Trim cuts only the render, so tightening it never re-fetches, re-tracks or shifts prompt frames.
     if "trim" in render:
         t0, t1 = render.pop("trim")
@@ -785,6 +803,26 @@ def render_spec(clip: Clip, spec: dict, seconds: float) -> dict:
 
 def silhouette(clip: Clip, masks: Path, render: dict, out: Path) -> None:
     venv_step(clip, SILHOUETTE, masks, render, out, flags=("--encode",))
+
+
+def check_masks(clip: Clip, art: Artifacts, render: dict, objects: list[dict], shaped: list) -> None:
+    """Report raw mask defects even on a frame the reviewer chose to repair."""
+    mystery = render["mystery"]
+    prompts = [p["frame"] for i in mystery for p in objects[i]["prompts"]]
+    spec = {"mystery": mystery, "prompts": prompts, "frames": render.get("frames")}
+    shape = render.get("matte") or render.get("detail")
+    qc = art.make(
+        "qc.json",
+        [QC.read_text(), SILHOUETTE.read_text(), spec, art.ledger["masks.npz"], *shaped],
+        lambda out: run(
+            [str(sam_python(clip)), str(QC), str(art.folder / "masks.npz"), json.dumps(spec), str(out)]
+            + ([shape] if shape else [])
+        ),
+    )
+    for flag in json.loads(qc.read_text())["flags"]:
+        first, last = flag["frames"]
+        indices = " and ".join(map(str, flag["objects"])) or "none"
+        print(f"  qc: {flag['check']}, object {indices}, frames {first}-{last}, worst {flag['worst']}")
 
 
 def contact_sheet(variants: dict[Path, float], out: Path) -> None:
@@ -900,27 +938,21 @@ def build(clips: list[Clip]) -> bool:
             (folder / "objects").mkdir(exist_ok=True)
             masks = art.make(
                 "masks.npz",
-                [[obj["kind"], Path(obj["cache"]).name] for obj in objects],
+                mask_recipe(objects),
                 lambda out: track_masks(clip, art, outputs["clip.mp4"], objects, out),
             )
+            remember_player(art, objects, render["mystery"])
             render = prepare_shape(clip, art, source, render, objects)
             shape_path = next((render[k] for k in ("matte", "detail") if k in render), None)
             shaped = shape_inputs(art, shape_path)
-            qc = art.make(
-                "qc.json",
-                [QC.read_text(), SILHOUETTE.read_text(), render["mystery"], art.ledger["masks.npz"], *shaped],
-                lambda out: run(
-                    [str(sam_python(clip)), str(QC), str(masks), json.dumps(render["mystery"]), str(out)]
-                    + ([shape_path] if shape_path else [])
-                ),
-            )
-            for f in json.loads(qc.read_text())["flags"]:
-                first, last = f["frames"]
-                objects_text = " and ".join(map(str, f["objects"])) or "none"
-                print(f"  qc: {f['check']}, object {objects_text}, frames {first}-{last}, worst {f['worst']}")
+            check_masks(clip, art, render, objects, shaped)
+            motion = []
+            if render.get("motion_repairs"):
+                motion = [(ROOT / "motion.py").read_text(), CROPS.read_text(), art.ledger["clip.mp4"]]
+                print(f"  motion repair: frames {render['motion_repairs']}")
             outputs["silhouette.mp4"] = art.make(
                 "silhouette.mp4",
-                [render, SILHOUETTE.read_text(), ENCODE, art.ledger["masks.npz"], *shaped],
+                [render, SILHOUETTE.read_text(), ENCODE, art.ledger["masks.npz"], *shaped, *motion],
                 lambda out: silhouette(clip, masks, render, out),
             )
         lengths = {name: trimmed.get(name, expected) for name in outputs}
@@ -969,6 +1001,57 @@ def approve(clips: list[Clip], approved: Path) -> bool:
     return ok
 
 
+def remember_player(art: Artifacts, objects: list[dict], mystery: list[int]) -> None:
+    """Keep the previous player cache identifiable when several prompts change together."""
+    player = None
+    if len(mystery) == 1:
+        i = mystery[0]
+        player = {
+            "index": i,
+            "cache": Path(objects[i]["cache"]).name,
+            "clip": art.ledger["clip.mp4"],
+            "masks": art.ledger["masks.npz"],
+        }
+    if art.ledger.get("player") != player:
+        art.ledger["player"] = player
+        art.ledger_path.write_text(json.dumps(art.ledger, indent=2))
+
+
+def prior_cache(art: Artifacts, objects: list[dict], player: int) -> Path | None:
+    """Find the old player's own cache. Older builds recorded only the hash of the whole ordered mask recipe."""
+    folder = art.folder / "objects"
+    previous = art.ledger.get("player")
+    if "player" not in art.ledger:
+        # With only one object edited, the other keys still match. A reorder or a second edit fails closed.
+        recipe = mask_recipe(objects)
+        for candidate in folder.glob("*.npz"):
+            recipe[player][1] = candidate.name
+            if recipe_key(recipe) == art.ledger.get("masks.npz"):
+                return candidate
+        return None
+    if not previous or previous["index"] != player or previous["clip"] != art.ledger["clip.mp4"]:
+        return None
+    if previous["masks"] != art.ledger["masks.npz"]:
+        return None
+    cache = folder / previous["cache"]
+    if any(i != player and Path(obj["cache"]) == cache for i, obj in enumerate(objects)):
+        return None
+    return cache if cache.is_file() else None
+
+
+def comparison(clip: Clip, art: Artifacts, video: Path, objects: list[dict]) -> dict | None:
+    """Compare the mystery player at the same object index in the last build, never across a footage change."""
+    assert clip.track is not None
+    marked = [i for i, obj in enumerate(clip.track["objects"]) if obj.get("mystery")]
+    if len(marked) != 1 or objects[marked[0]]["kind"] != "player":
+        return None
+    masks = art.folder / "masks.npz"
+    if not masks.exists() or masks.stat().st_mtime_ns < video.stat().st_mtime_ns:
+        print("  no previous masks on this footage for comparison")
+        return None
+    return {"player": marked[0], "masks": str(masks)}
+
+
 def preview(clip: Clip) -> None:
     """Write each prompted frame with its masks to the clip's preview/ folder, without tracking."""
     if not clip.track:
@@ -977,8 +1060,9 @@ def preview(clip: Clip) -> None:
     objects = track_objects(clip.track, art.folder, art.ledger["clip.mp4"])
     out = art.folder / "preview"
     shutil.rmtree(out, ignore_errors=True)
+    spec = {"objects": objects, "compare": comparison(clip, art, video, objects)}
     with sam_slot(clip, "preview") as slot:
-        venv_step(clip, TRACK, video, {"objects": objects}, out, flags=("--preview",), slot=slot)
+        venv_step(clip, TRACK, video, spec, out, flags=("--preview",), slot=slot)
 
 
 def propose(clip: Clip, frame: int) -> None:
@@ -997,7 +1081,11 @@ def window(clip: Clip, frames: list[int], chosen: list[int]) -> None:
     objects = track_objects(clip.track, art.folder, art.ledger["clip.mp4"])
     if unknown := [i for i in chosen if not 0 <= i < len(objects)]:
         sys.exit(f"{clip.id} has objects 0 to {len(objects) - 1}, not {', '.join(map(str, unknown))}")
-    spec = {"objects": objects, "window": {"objects": sorted(set(chosen)), "frames": frames}}
+    spec = {
+        "objects": objects,
+        "window": {"objects": sorted(set(chosen)), "frames": frames},
+        "compare": comparison(clip, art, video, objects),
+    }
     with sam_slot(clip, "window") as slot:
         venv_step(clip, TRACK, video, spec, art.folder / "window.png", flags=("--window",), slot=slot)
 
