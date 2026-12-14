@@ -16,7 +16,7 @@ The measurements below name clips by a short slug and players by letter. Player 
 | `matte.npz` | `matte.py`, MatAnyone 2, under the SAM slot | `source.mp4` and the mystery player's masks |
 | `detail.npz` | `detail.py`, SAM 2.1 large, under the SAM slot | `source.mp4`, the players' masks and his detail refines |
 | `qc.json` | `qc.py` | `masks.npz` and `matte.npz` or `detail.npz` |
-| `silhouette.mp4` | `silhouette.py`, then ffmpeg | `masks.npz`, `matte.npz` or `detail.npz`, and the render spec |
+| `silhouette.mp4` | `silhouette.py` streaming to ffmpeg | `masks.npz`, `matte.npz` or `detail.npz`, and the render spec |
 
 `matte.npz` and `detail.npz` hold only the model's output and the crop it ran on. Every rule that turns them into his layer, picks the frames that fall back to `masks.npz`, or flags them in QC runs at render time, so tuning one re-renders in seconds and never re-runs the model. Their recipes take `model_code` in `clips.py`, a hash of the code the step's entry point reaches in the checkout's own modules, with docstrings and comments left out, in place of the scripts' text. A change the step reaches re-runs the model with no version to bump. A rule beside it in the same file that the step never reaches does not. The hash errs toward a re-run: a reached module's other top-level statements count, a plain or star import of a module beside it counts all of that module, and a reached class counts its header and dunder methods. `qc.json` and `silhouette.mp4` take the text of `matte.py` and `detail.py`, which hold those rules. The hash is of `ast.unparse` output, so a Python upgrade that changes how that writes code re-runs every model once.
 
@@ -49,6 +49,16 @@ Tracking and the detail pass use SAM 2.1 large. A comparison on 2026-11-15 built
 | SAM 3.1, tracker only, one object at a time | 7.3 to 8.4 | 8.5 to 9.8 GB | lost the mystery player for 12 frames on one clip and bled another player's mask onto him on another |
 
 His shape differs little between small and large: their masks agree at a median IoU of 0.90 to 0.99 per clip. The ball is where large earns its time. No model drew the frame after a camera flash right, and on the clips drawn by the matte the matte's seed frames changed the final more than the model did. SAM 3.1 ran through a port of its tracker to the Apple GPU. Prompting its objects as one group drew players 35 to 58% too small, so each object ran alone, which is most of its time.
+
+### Sharing frames across prompt groups
+
+Objects with different first prompt frames run in separate groups so each group can start tracking forward and backward from its own prompt. SAM resets the objects between groups. Its image encoder sees the same pixels in each group, but the pinned predictor normally keeps features for just the last frame.
+
+On the Apple GPU, when at least two groups need tracking, `track.py` keeps frame features across those resets. It shares one set of position encodings for the fixed grid and keeps views of the already decoded CPU images. The cache lives for one track. Each group still writes its object masks as soon as it finishes. Single-group runs, including a single-object refine, use SAM's usual cache.
+
+After loading SAM, the worker estimates free memory from `memory_pressure`. It reserves the larger of 10 GiB and `BAGWORK_MIN_FREE` percent of physical memory, then uses at most 2 GiB of the remainder for feature maps. If there is no room it uses the usual cache. When the maps fill the budget, later frames run through the encoder as before.
+
+On 2026-12-14 the M4 tracked four objects in a 16-frame excerpt of the public replay with SAM 2.1 large. The test placed their earliest prompts on frames 1, 2, 8 and 11. One object had two prompts. In one run per version, encoder calls including warmup fell from 67 to 16 and worker wall time including startup fell from 65.44 s to 26.89 s. All 64 masks matched bit for bit. Both runs shared one slot hold, so the wait for the slot is excluded. This short test has unusually high reuse. It doesn't measure a whole first build.
 
 ### Tracking speed
 
@@ -204,7 +214,7 @@ Prototyping on player A's clips settled four things. SAM's video mode over the c
 
 The prototype cut his leg on `den-handles` frame 52 and `okc-pullup-close` frame 63 because it removed every pixel another player's 720p mask held, sure or not. Rule 3 cedes only the unsure ones.
 
-**Speckle.** After ownership, a piece of him not joined to the rest smaller than 2% of his area is removed, and a hole in him smaller than 1% of his area is filled. Joined means 8-connected at the crop's resolution. A real limb past a defender is a bigger piece than that, and SAM's specks on a light floor are smaller.
+**Speckle.** After ownership, a piece of him not joined to the rest smaller than 2% of his area is removed, and a hole in him smaller than 1% of his area is filled. Joined means 8-connected at the crop's resolution. A real limb past a defender is a bigger piece than that, and SAM's specks on a light floor are smaller. To find those pieces, `components` joins horizontal runs in adjacent rows wherever they overlap or touch at a corner. The first pixel of each piece gives its label, so ties keep the same order.
 
 **Ball.** His edge comes from the crop and the ball's from the 720p clip, so they do not meet where he holds it, and a thin dark ring shows between them. At render, where the ball is within 3 pixels of him at 720 tall, the gap between them is closed by a closing of the two together, and the closed pixels draw as him. With the white ball, the two read as one shape.
 
@@ -249,6 +259,16 @@ A verdict that rests on `"auto"` is right when `"auto"` picks the matte exactly 
 It exits 1 when today's thresholds get a verdict wrong.
 
 On 2026-11-14 the backfilled file reproduces every share above to the whole percent and gets no verdict wrong. `DETAIL_BELOW` holds from 0.229 to 0.261, `GHOST_FRAME` from 0.025 to 0.063, and `MATTE_GHOSTING` from 0.097 to 0.262. `MATTE_FALLBACK` can take any value from 0 to 1, because `den-iso`, the one clip that falls back on more than 5%, also ghosts on 66%. No verdict yet needs the fallback check. Player B's four losses are SAM wins, because their approved renders kept SAM's shape. Player A's wide clips are recorded as detail wins from the detail pass's prototyping, not blind judging.
+
+### Rendering from cached masks
+
+`clips.py build` runs `silhouette.py --encode` to stream RGB frames to ffmpeg as uncompressed PPM. Running `silhouette.py` directly without that flag still writes numbered PNGs. A gray clip blends one channel and expands it to RGB just before encoding. A clip with an orange ball blends all three.
+
+The crop and ball checks use the first and last occupied rows for each player's height. Only the ball and hoop need centroids. At native size each mask needs blurring and blending only inside its box plus padding for the blur. The gap and edge rules still get full coverage maps for the ball and mystery player.
+
+On 2026-12-14 the M4 rebuilt the public replay (198 frames, 11 objects, full frame, SAM masks) with a different `ball_keys` correction on each run. After one warmup, three paired runs alternated which version ran first. Median wall time for `clips.py build` fell from 24.95 s to 2.49 s, including the contact sheet and verification. Each pair had identical MP4, contact sheet and QC bytes. These times exclude tracking and any wait for the SAM slot. A prompt change still needs tracking, and a clip with a detail or matte pass still computes the mystery player's layer.
+
+Two clips with cached detail passes timed just the render and encode, one run per version on each clip. A 189-frame full view fell from 86.7 s to 19.0 s and a 184-frame crop following the ball handler from 28.2 s to 11.5 s. Both pairs produced identical MP4 bytes.
 
 ### Encoding
 

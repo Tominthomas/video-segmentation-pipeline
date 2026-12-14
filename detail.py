@@ -96,30 +96,37 @@ def prompt_to_crop(prompt: dict, origin: np.ndarray, ratio: tuple[float, float],
 
 
 def components(mask: np.ndarray) -> tuple[np.ndarray, dict[int, int]]:
-    """Each 8-connected piece of the mask labeled by one of its pixels' flat index plus one, 0 off the mask, and each
-    label's pixel count."""
-    h, w = mask.shape
-    off = h * w + 1
-    label = np.where(mask, np.arange(1, off).reshape(h, w), off)
-    lookup = np.r_[0, label.ravel(), off]
-    while True:
-        padded = np.pad(label, 1, constant_values=off)
-        low = label
-        for dy in (0, 1, 2):
-            for dx in (0, 1, 2):
-                low = np.minimum(low, padded[dy : dy + h, dx : dx + w])
-        low = np.where(mask, low, off)
-        # Each label names a pixel whose own label may be lower still, so following it joins a piece in few steps.
-        lookup[1:-1] = low.ravel()
-        for _ in range(4):
-            low = lookup[low]
-            lookup[1:-1] = low.ravel()
-        if np.array_equal(low, label):
-            break
-        label = low
-    label = np.where(mask, label, 0)
-    found, counts = np.unique(label[mask], return_counts=True)
-    return label, dict(zip(found.tolist(), counts.tolist(), strict=True))
+    """Label each 8-connected piece by its first pixel's flat index plus one, and count its pixels."""
+    # Join horizontal runs instead of repeatedly scanning the whole crop for connected pixels. Each row
+    # has width + 1 possible boundaries, so even a run that fills the row has two distinct ends.
+    stride = mask.shape[1] + 1
+    edges = np.flatnonzero(np.diff(mask, axis=1, prepend=False, append=False))
+    starts, stops = edges[::2], edges[1::2]
+    parent = list(range(len(starts)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    # A run touches every run in the row above whose interval overlaps its own. Equality at either
+    # exclusive stop counts too, since those pixels meet diagonally.
+    first = np.searchsorted(stops, starts - stride)
+    end = np.searchsorted(starts, stops - stride, side="right")
+    for i, (lo, hi) in enumerate(zip(first, end, strict=True)):
+        for j in range(lo, hi):
+            a, b = root(i), root(j)
+            parent[max(a, b)] = min(a, b)
+
+    roots = np.asarray([root(i) for i in range(len(starts))], dtype=np.intp)
+    lengths = stops - starts
+    # Drop the extra boundary in each preceding row to recover flat pixel indices.
+    ids = starts - starts // stride + 1
+    labels = np.zeros(mask.shape, dtype=np.intp)
+    labels[mask] = np.repeat(ids[roots], lengths)
+    counts = np.bincount(roots, weights=lengths)
+    return labels, {int(ids[i]): int(counts[i]) for i in np.flatnonzero(counts)}
 
 
 def despeckle(mask: np.ndarray) -> np.ndarray:

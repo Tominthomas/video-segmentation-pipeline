@@ -77,6 +77,12 @@ class Prompts(unittest.TestCase):
 
 
 class Components(unittest.TestCase):
+    def test_a_run_can_join_two_above_it_but_never_wraps_at_a_row_break(self):
+        mask = np.array([[1, 0, 1, 0, 0], [0, 1, 0, 0, 1], [1, 0, 0, 0, 0]], bool)
+        labels, sizes = components(mask)
+        np.testing.assert_array_equal(labels, [[1, 0, 1, 0, 0], [0, 1, 0, 0, 10], [1, 0, 0, 0, 0]])
+        self.assertEqual(sizes, {1: 4, 10: 1})
+
     def test_pieces_touching_at_a_corner_are_one_and_apart_are_two(self):
         mask = np.zeros((9, 9), bool)
         mask[1:3, 1:3] = True

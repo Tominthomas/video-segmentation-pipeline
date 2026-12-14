@@ -784,28 +784,7 @@ def render_spec(clip: Clip, spec: dict, seconds: float) -> dict:
 
 
 def silhouette(clip: Clip, masks: Path, render: dict, out: Path) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        frames = Path(tmp) / "frames"
-        venv_step(clip, SILHOUETTE, masks, render, frames)
-        run(
-            [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-framerate",
-                str(FPS),
-                "-i",
-                str(frames / "%05d.png"),
-                "-vf",
-                f"scale=-2:{HEIGHT}",
-                *ENCODE,
-                "-an",
-                "-f",
-                "mp4",
-                str(out),
-            ]
-        )
+    venv_step(clip, SILHOUETTE, masks, render, out, flags=("--encode",))
 
 
 def contact_sheet(variants: dict[Path, float], out: Path) -> None:

@@ -10,8 +10,8 @@ track.json lists objects as {"kind", "prompts", "cache"}. Each prompt is {"frame
 add "box" [x0, y0, x1, y1]. The first places the object and later ones pull its mask back after it drifts.
 "cache" is the object's own mask file, named by clips.py from a hash of its prompts, so an unchanged object is
 never tracked again.
-Tracking is the slow step (about 0.3 s per frame for the image encoder plus 0.3 s per object per frame on an
-M4), so its masks are cached for silhouette.py.
+On the Apple GPU, a build with several prompt groups reuses the image encoder's work across groups when
+memory permits. Tracking memory stays separate for each object.
 """
 
 import json
@@ -29,6 +29,7 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 from sam2.sam2_video_predictor import SAM2VideoPredictor
 
+from clips import MIN_FREE, free_memory
 from silhouette import TINTS, load
 
 # Large over small: docs/SPEC.md#tracking-model. detail.py tracks with the same model.
@@ -40,6 +41,9 @@ MISFILED = 0.5
 # screen tall.
 TILE = 640
 COLUMNS = 3
+# Leave room for a large track (docs/SPEC.md#tracking-model) before retaining any extra feature maps.
+TRACK_RESERVE = 10 * 1024**3
+FEATURE_BYTES = 2 * 1024**3
 
 
 def save(path: Path, masks: np.ndarray, **extra) -> None:
@@ -75,7 +79,53 @@ def session(clip: Path, offload_state: bool):
             yield predictor, state, Path(tmp)
 
 
-def add_prompts(predictor: SAM2VideoPredictor, state: dict, obj_id: int, obj: dict) -> list[tuple[int, np.ndarray]]:
+def feature_budget() -> int:
+    """On the Mac, spend only memory above both the SAM slot's threshold and the measured tracking peak."""
+    total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    reserve = max(TRACK_RESERVE, total * MIN_FREE // 100)
+    return min(FEATURE_BYTES, max(0, total * free_memory() // 100 - reserve))
+
+
+class FrameFeatures:
+    """Retain SAM's image features across prompt groups in one clip, never the objects' tracking memory."""
+
+    def __init__(self, state: dict, budget: int):
+        self.frames = {}
+        self.remaining = budget
+        self.transient: int | None = None
+        # init_state warms the encoder on frame zero. Position encodings depend only on the grid size.
+        self.positions = state["cached_features"][0][1]["vision_pos_enc"]
+        self.remember(state)
+
+    def remember(self, state: dict) -> None:
+        """On a miss SAM replaces cached_features with a one-frame dict. Put the shared dict back after each
+        prompt and propagation step so the next lookup can hit any retained frame."""
+        latest = state["cached_features"]
+        if latest is self.frames:
+            return
+        state["cached_features"] = self.frames
+        frame, (_, output) = next(iter(latest.items()))
+        if frame in self.frames:
+            return
+        if self.transient is not None:
+            del self.frames[self.transient]
+            self.transient = None
+        size = sum(t.nbytes for t in output["backbone_fpn"])
+        if size > self.remaining:
+            # Preserve SAM's usual one-frame cache for consecutive prompts even when the budget is full.
+            self.frames.update(latest)
+            self.transient = frame
+        else:
+            # Reuse the decoded CPU image instead of holding another copy on the GPU. The pinned predictor
+            # expands this view but consumes only the feature maps and position encodings.
+            image = state["images"][frame].unsqueeze(0)
+            self.frames[frame] = (image, {**output, "vision_pos_enc": self.positions})
+            self.remaining -= size
+
+
+def add_prompts(
+    predictor: SAM2VideoPredictor, state: dict, obj_id: int, obj: dict, features: FrameFeatures | None = None
+) -> list[tuple[int, np.ndarray]]:
     """Prompt one object and return its mask on each prompted frame, the masks propagation conditions on."""
     shown = []
     for prompt in obj["prompts"]:
@@ -90,6 +140,8 @@ def add_prompts(predictor: SAM2VideoPredictor, state: dict, obj_id: int, obj: di
             box=prompt.get("box"),
         )
         shown.append((frame, (logits[obj_ids.index(obj_id), 0] > 0).cpu().numpy()))
+        if features is not None:
+            features.remember(state)
     return shown
 
 
@@ -98,14 +150,15 @@ def groups(objects: list[dict]) -> list[list[int]]:
 
     SAM starts both propagation passes at the earliest prompt of any object in the state, so an object prompted later
     would never be tracked backward from its own prompt. Objects are therefore tracked in groups that share an
-    earliest prompt frame. Objects never influence each other in SAM 2.1, so grouping only saves running the image
-    encoder once per group instead of once per object.
+    earliest prompt frame. SAM 2.1 tracks each object independently.
     """
     order = sorted(range(len(objects)), key=lambda i: first_frame(objects[i]))
     return [list(group) for _, group in groupby(order, key=lambda i: first_frame(objects[i]))]
 
 
-def propagate(predictor: SAM2VideoPredictor, state: dict, group: list[dict], frames: range) -> np.ndarray:
+def propagate(
+    predictor: SAM2VideoPredictor, state: dict, group: list[dict], frames: range, features: FrameFeatures | None = None
+) -> np.ndarray:
     """Prompt a group that shares an earliest prompt and return its [object, frame, h, w] masks over the frames.
 
     Frames from that prompt on are tracked forward and earlier ones backward, as a full track does. Each pass starts at
@@ -114,7 +167,7 @@ def propagate(predictor: SAM2VideoPredictor, state: dict, group: list[dict], fra
     """
     predictor.reset_state(state)
     for obj_id, obj in enumerate(group):
-        add_prompts(predictor, state, obj_id, obj)
+        add_prompts(predictor, state, obj_id, obj, features)
     first = first_frame(group[0])
     passes = []
     if frames.stop > first:
@@ -127,6 +180,8 @@ def propagate(predictor: SAM2VideoPredictor, state: dict, group: list[dict], fra
     masks = np.zeros((len(group), len(frames), state["video_height"], state["video_width"]), bool)
     for start, count, reverse in passes:
         for frame, obj_ids, logits in predictor.propagate_in_video(state, start, count, reverse=reverse):
+            if features is not None:
+                features.remember(state)
             if frame not in frames:
                 continue
             for i, obj_id in enumerate(obj_ids):
@@ -137,6 +192,8 @@ def propagate(predictor: SAM2VideoPredictor, state: dict, group: list[dict], fra
 def track(predictor: SAM2VideoPredictor, state: dict, objects: list[dict]) -> None:
     """Track each object and write its [frame, h, w] masks to its cache file as soon as its group finishes."""
     found = groups(objects)
+    budget = feature_budget() if len(found) > 1 and state["device"].type == "mps" else 0
+    features = FrameFeatures(state, budget) if budget else None
     for n, indices in enumerate(found, start=1):
         group = [objects[i] for i in indices]
         kinds = ", ".join(obj["kind"] for obj in group)
@@ -146,9 +203,12 @@ def track(predictor: SAM2VideoPredictor, state: dict, objects: list[dict]) -> No
             file=sys.stderr,
             flush=True,
         )
-        masks = propagate(predictor, state, group, range(state["num_frames"]))
+        masks = propagate(predictor, state, group, range(state["num_frames"]), features)
         for obj, obj_masks in zip(group, masks, strict=True):
             save(Path(obj["cache"]), obj_masks)
+    # The caller keeps state alive while it assembles the full clip's masks.
+    if features is not None:
+        features.frames.clear()
 
 
 def misfiled(objects: list[dict], i: int, prompt: dict, mask: np.ndarray, others: dict[int, np.ndarray]) -> list[str]:

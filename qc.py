@@ -90,7 +90,7 @@ def flags(kinds: list[str], masks: np.ndarray, mystery: list[int]) -> list[dict]
     """Every flagged run of frames in the [frame, object, h, w] masks, by check and object."""
     stats = [shapes(masks[:, i]) for i in range(len(kinds))]
     players = [i for i, kind in enumerate(kinds) if kind == "player"]
-    scale = player_height(kinds, stats, masks.shape[2])
+    scale = player_height([stats[i][1][:, 3] - stats[i][1][:, 1] for i in players], masks.shape[2])
     measurable = np.isfinite(scale) and scale > 0
     every = np.ones(len(masks), bool)
     found = []

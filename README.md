@@ -56,7 +56,7 @@ The pipeline runs on a Mac with Apple Silicon, where SAM uses the Apple GPU. On 
 
 3. Optionally, install matting. [docs/SPEC.md](docs/SPEC.md#matting) has the steps. MatAnyone 2 allows non-commercial use only. Without it, a clip that would use the matte draws SAM's shape, and the build says why.
 
-SAM 2.1 large needs about 10 GB of free memory. It peaked at 7.8 to 10.0 GB on four test clips. `clips.py` runs one SAM job at a time, [first come, first served](docs/SPEC.md#the-sam-slot), and waits until 30% of memory is free. Set `BAGWORK_MIN_FREE` to change that percentage.
+SAM 2.1 large peaked at 7.8 to 10.0 GB on four test clips. When there's room, the Apple GPU tracker also keeps up to 2 GiB of [frame features](docs/SPEC.md#sharing-frames-across-prompt-groups) to reuse across prompt groups. `clips.py` runs one SAM job at a time, [first come, first served](docs/SPEC.md#the-sam-slot), and waits until 30% of memory is free. Set `BAGWORK_MIN_FREE` to change that percentage.
 
 ## Build the sample clips
 
@@ -77,7 +77,7 @@ Each clip gets a folder under `media/clips/<id>/`, which git ignores:
 | `masks.npz` | SAM's masks, for a clip with a `track` entry |
 | `silhouette.mp4` | the silhouette render, for a clip with a `track` entry |
 
-Tracking takes about 0.5 seconds per object per frame on an M4. The replay has 198 frames and 11 objects, so expect its first build to take about 20 minutes. Later builds reuse the cached masks. Each build checks the size, duration, audio and metadata of every output, and checks `silhouette.mp4` against [the render contract](#the-render-contract).
+The replay has 198 frames and 11 objects. Budget about 20 minutes for the first build on an M4, plus any wait for the SAM slot. Later builds reuse the cached masks. Changing a ball position on this replay took [about 2.5 seconds](docs/SPEC.md#rendering-from-cached-masks) to rebuild. Each build checks the size, duration, audio and metadata of every output, and checks `silhouette.mp4` against [the render contract](#the-render-contract).
 
 To see the masks, an overlay and the QC flags in a browser, run `python3 clips.py review <id>`.
 
