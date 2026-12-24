@@ -406,8 +406,12 @@ def take_ticket(queue: Path, *, quick: bool = False, resumed: bool = False):
 
 
 def quick_waiting() -> bool:
-    """Whether a short check is in line for the SAM slot."""
-    return any(Ticket(path).waiting() for path in SAM_QUEUE.glob("[0-9]*-quick"))
+    """Whether a short check would get the SAM slot next if a build gave it up. A ticket without a group puts the line
+    in arrival order, where it might not."""
+    waiting = [path.name for path in SAM_QUEUE.glob("[0-9]*") if Ticket(path).waiting()]
+    return any(name.endswith("-quick") for name in waiting) and all(
+        name.endswith(("-quick", "-batch")) for name in waiting
+    )
 
 
 def tickets_ahead(ticket: Ticket) -> int:
@@ -542,8 +546,11 @@ def track_masks(clip: Clip, art: Artifacts, video: Path, objects: list[dict], ou
     log.write_text(f"{time.strftime('%X')} queued, waiting for the SAM slot\n")
     print(f"  tracking {missing} of {len(objects)} objects, progress in {log}", flush=True)
     seconds, turns, finished = 0.0, 0, False
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=art.folder) as tmp:
         spec["paused"] = str(Path(tmp) / "paused.pt")
+        # Another command can replace clip.mp4 while this one waits. Every turn must track the footage it started on.
+        pinned = Path(tmp) / video.name
+        pinned.hardlink_to(video)
         while not finished:
             with sam_slot(clip, "build", log, resumed=turns > 0) as slot:
                 with log.open("a") as f:
@@ -551,7 +558,7 @@ def track_masks(clip: Clip, art: Artifacts, video: Path, objects: list[dict], ou
                         f"{time.strftime('%X')} slot acquired, loading SAM for {missing} of {len(objects)} objects\n"
                     )
                 started = time.monotonic()
-                finished = venv_step(clip, TRACK, video, spec, out, log, slot=slot)
+                finished = venv_step(clip, TRACK, pinned, spec, out, log, slot=slot)
                 seconds += time.monotonic() - started
             turns += 1
             if not finished:

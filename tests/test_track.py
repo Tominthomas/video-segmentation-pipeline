@@ -111,7 +111,7 @@ class PausedTrack(unittest.TestCase):
         """Track two objects first prompted at frame 25 of 60, and return the masks, the frames tracked and how often
         it paused."""
         prompts = [{"frame": f, "points": [[1, 1]], "avoid": []} for f in (25, 40)]
-        group = [{"prompts": prompts[:1]}, {"prompts": prompts}]
+        group = [{"cache": "a", "prompts": prompts[:1]}, {"cache": "b", "prompts": prompts}]
         predictor: Any = RecurrentPredictor()
         pauses = 0
         with (
@@ -139,6 +139,23 @@ class PausedTrack(unittest.TestCase):
                 np.testing.assert_array_equal(resumed, masks)
                 self.assertEqual(frames, tracked)
 
+    def test_a_group_that_lost_an_object_to_another_build_starts_over(self):
+        prompt = {"frame": 25, "points": [[1, 1]], "avoid": []}
+        group = [{"cache": name, "prompts": [prompt]} for name in "ab"]
+        state = {"video_height": 4, "video_width": 5, "device": torch.device("cpu")}
+        predictor: Any = RecurrentPredictor()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.redirect_stderr(io.StringIO()),
+            mock.patch.object(track, "MIN_TURN", 0),
+            mock.patch.object(track, "quick_waiting", side_effect=[False, True, *[False] * 200]),
+        ):
+            alone = track.propagate(predictor, state, group[1:], range(60))
+            turn = track.Turn(Path(tmp) / "paused.pt")
+            with self.assertRaises(SystemExit):
+                track.propagate(predictor, state, group, range(60), turn=turn)
+            np.testing.assert_array_equal(track.propagate(predictor, state, group[1:], range(60), turn=turn), alone)
+
     def test_a_build_keeps_the_slot_early_in_its_turn_and_when_orphaned(self):
         turn = track.Turn(Path("unused"))
         with mock.patch.object(track, "quick_waiting", return_value=True):
@@ -146,6 +163,8 @@ class PausedTrack(unittest.TestCase):
             turn.started -= track.MIN_TURN
             self.assertTrue(turn.over())
             with mock.patch.object(track.os, "getppid", return_value=1):
+                self.assertFalse(turn.over())
+                turn.parent = 1
                 self.assertFalse(turn.over())
 
 

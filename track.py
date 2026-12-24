@@ -176,7 +176,7 @@ def groups(objects: list[dict]) -> list[list[int]]:
 
 class Turn:
     """A build's turn on the SAM slot. It ends early when a short check is waiting, by saving the group's progress to
-    path and exiting with PAUSED. The next run's first group is the same one, since finished groups are cached."""
+    path and exiting with PAUSED. The next run resumes the group if it still has the same objects to track."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -184,10 +184,14 @@ class Turn:
         self.parent = os.getppid()
 
     def over(self) -> bool:
-        # With the build that started it gone, no one would resume, so an orphan runs on and caches its objects.
-        return time.monotonic() - self.started >= MIN_TURN and os.getppid() == self.parent and quick_waiting()
+        # With the build that started it gone, no one would resume, so an orphan, which init adopts, runs on and caches
+        # its objects.
+        attended = os.getppid() == self.parent != 1
+        return time.monotonic() - self.started >= MIN_TURN and attended and quick_waiting()
 
-    def pause(self, predictor: SAM2VideoPredictor, state: dict, masks: np.ndarray, passes: list) -> None:
+    def pause(
+        self, predictor: SAM2VideoPredictor, state: dict, group: list[dict], masks: np.ndarray, passes: list
+    ) -> None:
         """Save what the remaining (start, count, reverse) passes read, then exit."""
         # SAM looks back at most this many frames from the one it is on. A later backward pass starts beside frames
         # the forward pass tracked, so each pass's start counts.
@@ -200,6 +204,7 @@ class Turn:
             # An offloaded state's copies to the CPU may still be in flight.
             torch.mps.synchronize()
         progress = {
+            "caches": [obj["cache"] for obj in group],
             "state": {k: state[k] for k in OBJECT_STATE},
             "masks": torch.from_numpy(np.packbits(masks, axis=-1)),
             "passes": passes,
@@ -208,12 +213,15 @@ class Turn:
         print(f"paused for a short check before frame {passes[0][0]}", file=sys.stderr, flush=True)
         sys.exit(PAUSED)
 
-    def resume(self, state: dict) -> tuple[np.ndarray, list] | None:
-        """Restore a paused group into state and return its masks so far and its remaining passes, if one paused."""
+    def resume(self, state: dict, group: list[dict]) -> tuple[np.ndarray, list] | None:
+        """Restore the group into state and return its masks so far and its remaining passes, if it was the one that
+        paused. Another build can cache some of its objects meanwhile. The rest then start over."""
         if not self.path.exists():
             return None
         progress = torch.load(self.path)
         self.path.unlink()
+        if progress["caches"] != [obj["cache"] for obj in group]:
+            return None
         state.update(progress["state"])
         masks = np.unpackbits(progress["masks"].numpy(), axis=-1, count=state["video_width"]).astype(bool)
         return masks, progress["passes"]
@@ -234,7 +242,7 @@ def propagate(
     only in the memory it starts with.
     """
     predictor.reset_state(state)
-    if turn and (progress := turn.resume(state)):
+    if turn and (progress := turn.resume(state, group)):
         masks, passes = progress
     else:
         for obj_id, obj in enumerate(group):
@@ -253,7 +261,7 @@ def propagate(
             # SAM skips a backward pass that starts at frame 0, so frame 0 stays with the frame before it.
             resumable = rest[1] >= 0 and not (reverse and rest[0] == 0)
             if turn and resumable and turn.over():
-                turn.pause(predictor, state, masks, [rest, *passes])
+                turn.pause(predictor, state, group, masks, [rest, *passes])
     return masks
 
 
@@ -270,7 +278,7 @@ def plan_passes(first: int, frames: range) -> list[tuple[int, int, bool]]:
     return passes
 
 
-def track(predictor: SAM2VideoPredictor, state: dict, objects: list[dict], turn: Turn) -> None:
+def track(predictor: SAM2VideoPredictor, state: dict, objects: list[dict], turn: Turn | None = None) -> None:
     """Track each object and write its [frame, h, w] masks to its cache file as soon as its group finishes."""
     found = groups(objects)
     budget = feature_budget() if len(found) > 1 and state["device"].type == "mps" else 0
@@ -484,7 +492,7 @@ def main() -> None:
         return
     missing = [obj for obj in objects if not Path(obj["cache"]).exists()]
     if missing:
-        turn = Turn(Path(spec["paused"]))
+        turn = Turn(Path(spec["paused"])) if "paused" in spec else None
         with session(clip, offload_state=True) as (predictor, state, _):
             track(predictor, state, missing, turn)
     print(f"  tracked {len(missing)} of {len(objects)} objects, the rest were cached")

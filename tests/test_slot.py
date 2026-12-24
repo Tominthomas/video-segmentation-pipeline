@@ -165,6 +165,29 @@ class Priority(SlotCase):
                 self.assertEqual(json.loads(clips.SAM_HOLDER.read_text())["quick"], quick)
 
 
+class Tracking(SlotCase):
+    def test_a_paused_build_resumes_on_the_footage_it_started_on(self):
+        art, video, seen = clips.Artifacts(self.state), self.state / "clip.mp4", []
+        video.write_text("first cut")
+
+        def worker(_clip, _script, src, *_args, **_kwargs) -> bool:
+            seen.append((src.read_text(), json.loads(clips.SAM_HOLDER.read_text())["command"]))
+            replacement = self.state / "new.mp4"
+            replacement.write_text("second cut")
+            replacement.replace(video)
+            return len(seen) == 2
+
+        with (
+            mock.patch.object(clips, "venv_step", side_effect=worker),
+            mock.patch.multiple(clips, sam_python=mock.DEFAULT, comparison=mock.DEFAULT, probe=mock.DEFAULT) as fakes,
+        ):
+            fakes["comparison"].return_value = None
+            fakes["probe"].return_value = {"streams": [{"codec_type": "video", "nb_frames": "9"}]}
+            clips.track_masks(CLIP, art, video, [{"cache": str(self.state / "missing.npz")}], self.state / "masks.npz")
+        self.assertEqual(seen, [("first cut", "build")] * 2)
+        self.assertEqual(art.ledger["track"]["objects"], 1)
+
+
 class Slot(SlotCase):
     def setUp(self):
         super().setUp()
@@ -231,6 +254,7 @@ class Slot(SlotCase):
             clips.fcntl.flock(file, clips.fcntl.LOCK_EX)
             with take_ticket(self.queue) as build, take_ticket(self.queue, quick=True) as preview:
                 self.assertEqual([tickets_ahead(t) for t in (build, preview)], [1, 2])
+                self.assertFalse(clips.quick_waiting())
         with take_ticket(self.queue) as build, take_ticket(self.queue, quick=True) as preview:
             self.assertEqual([tickets_ahead(t) for t in (build, preview)], [1, 0])
         self.assertEqual(self.tickets(), [])
