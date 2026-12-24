@@ -33,10 +33,9 @@ from sam2.sam2_video_predictor import SAM2VideoPredictor
 
 from clips import MIN_FREE, free_memory
 from corrections import WARN_LOSS, loss, mark, previous, warn_losses
+from sam import load_predictor
 from silhouette import TINTS, load
 
-# Large over small: docs/SPEC.md#tracking-model. detail.py tracks with the same model.
-MODEL = "facebook/sam2.1-hiera-large"
 # A refine with more than this share of its keep points, or of the mask it makes, on another object's mask is
 # probably filed under the wrong object.
 MISFILED = 0.5
@@ -129,7 +128,7 @@ def session(clip: Path, offload_state: bool):
         subprocess.run(
             ["ffmpeg", "-v", "error", "-i", str(clip), "-q:v", "2", "-start_number", "0", str(frames)], check=True
         )
-        predictor = SAM2VideoPredictor.from_pretrained(MODEL, device=device)
+        predictor = load_predictor(device)
         # The predictor always stores its memory as bfloat16, so the whole run must autocast to match it.
         with torch.inference_mode(), torch.autocast(device, dtype=torch.bfloat16):
             yield predictor, open_state(predictor, Path(tmp), offload_state), Path(tmp)
