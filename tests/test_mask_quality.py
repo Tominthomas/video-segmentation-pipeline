@@ -171,7 +171,7 @@ class Corrections(unittest.TestCase):
             spec = clips.comparison(clip, art, video, updated)
             assert spec
             masks[2, 1] = False
-            corrections.warn_losses(spec, updated, masks)
+            corrections.warn_losses(spec, updated, masks.shape, lambda frame: masks[frame, 1])
             self.assertIn("CHECK frame 2: object 1 lost 100.0%", log.getvalue())
             self.assertEqual(list(corrections.previous(spec, updated, [2], (1, 2, 8, 17))), [])
             art.ledger["clip.mp4"] = "changed"

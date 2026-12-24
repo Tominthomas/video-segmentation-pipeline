@@ -16,6 +16,7 @@ memory permits. Tracking memory stays separate for each object.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ import time
 from contextlib import contextmanager
 from itertools import groupby
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -47,11 +49,65 @@ TRACK_RESERVE = 10 * 1024**3
 FEATURE_BYTES = 2 * 1024**3
 
 
-def save(path: Path, masks: np.ndarray, **extra) -> None:
+class Packed(NamedTuple):
+    """Masks at one bit a pixel, as the mask files hold them. A clip's masks unpacked take gigabytes."""
+
+    bits: np.ndarray
+    width: int
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (*self.bits.shape[:-1], self.width)
+
+    def unpack(self, *index: int) -> np.ndarray:
+        """The masks at index as bools, such as one frame's or one object's."""
+        return np.unpackbits(self.bits[index], axis=-1, count=self.width).view(bool)
+
+
+def save(path: Path, masks: Packed, **extra) -> None:
     """Write packed masks through a temp file, so a killed run never leaves a half-written one."""
     tmp = path.with_name(f".tmp-{path.name}")
-    np.savez_compressed(tmp, bits=np.packbits(masks, axis=-1), shape=np.asarray(masks.shape), **extra)
+    np.savez_compressed(tmp, bits=masks.bits, shape=np.asarray(masks.shape), **extra)
     tmp.replace(path)
+
+
+def load_packed(path: Path) -> Packed:
+    with np.load(path) as data:
+        return Packed(data["bits"], int(data["shape"][-1]))
+
+
+class Frames:
+    """A folder of numbered JPEGs as the normalized images SAM reads, each decoded when SAM asks for it.
+
+    SAM's own loader decodes the whole clip first and holds it as float32, 12 MiB a frame. It reads one frame at a
+    time, so nothing needs the rest in memory. The arithmetic is the loader's, so the pixels match it bit for bit.
+    """
+
+    MEAN = torch.tensor((0.485, 0.456, 0.406))[:, None, None]
+    STD = torch.tensor((0.229, 0.224, 0.225))[:, None, None]
+
+    def __init__(self, folder: Path, size: int):
+        self.paths = sorted(folder.glob("*.jpg"))
+        self.size = size
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, frame: int) -> torch.Tensor:
+        with Image.open(self.paths[frame]) as image:
+            pixels = np.array(image.convert("RGB").resize((self.size, self.size)))
+        return (torch.from_numpy(pixels / 255.0).permute(2, 0, 1).float() - self.MEAN) / self.STD
+
+
+def open_state(predictor: SAM2VideoPredictor, folder: Path, offload_state: bool) -> dict:
+    """SAM's state over a folder of frames named 00000.jpg and up, with the frames decoded on demand."""
+    images = Frames(folder, predictor.image_size)
+    # init_state decodes every frame it finds, so it gets the first one alone and the whole clip after.
+    with tempfile.TemporaryDirectory() as first:
+        shutil.copy(images.paths[0], first)
+        state = predictor.init_state(first, offload_video_to_cpu=True, offload_state_to_cpu=offload_state)
+    state["images"], state["num_frames"] = images, len(images)
+    return state
 
 
 def first_frame(obj: dict) -> int:
@@ -76,8 +132,7 @@ def session(clip: Path, offload_state: bool):
         predictor = SAM2VideoPredictor.from_pretrained(MODEL, device=device)
         # The predictor always stores its memory as bfloat16, so the whole run must autocast to match it.
         with torch.inference_mode(), torch.autocast(device, dtype=torch.bfloat16):
-            state = predictor.init_state(tmp, offload_video_to_cpu=True, offload_state_to_cpu=offload_state)
-            yield predictor, state, Path(tmp)
+            yield predictor, open_state(predictor, Path(tmp), offload_state), Path(tmp)
 
 
 def feature_budget() -> int:
@@ -117,10 +172,9 @@ class FrameFeatures:
             self.frames.update(latest)
             self.transient = frame
         else:
-            # Reuse the decoded CPU image instead of holding another copy on the GPU. The pinned predictor
-            # expands this view but consumes only the feature maps and position encodings.
-            image = state["images"][frame].unsqueeze(0)
-            self.frames[frame] = (image, {**output, "vision_pos_enc": self.positions})
+            # The pinned predictor expands the image but consumes only the feature maps and position encodings, so
+            # one blank pixel stands in for it.
+            self.frames[frame] = (torch.empty(1, 1, 1, 1), {**output, "vision_pos_enc": self.positions})
             self.remaining -= size
 
 
@@ -157,9 +211,22 @@ def groups(objects: list[dict]) -> list[list[int]]:
     return [list(group) for _, group in groupby(order, key=lambda i: first_frame(objects[i]))]
 
 
+def forget(predictor: SAM2VideoPredictor, state: dict, frame: int, start: int, reverse: bool) -> None:
+    """Drop the object memory that no later frame reads, after a pass that began at start has tracked frame.
+
+    SAM looks back at most max_obj_ptrs_in_encoder frames but keeps every frame's memory. The backward pass begins
+    beside the prompt and looks at the forward pass's frames there, so those stay. Prompted frames are kept apart.
+    """
+    reach = predictor.max_obj_ptrs_in_encoder
+    stale = frame + reach if reverse else frame - reach
+    if reverse or stale > start + reach:
+        for output in state["output_dict_per_obj"].values():
+            output["non_cond_frame_outputs"].pop(stale, None)
+
+
 def propagate(
     predictor: SAM2VideoPredictor, state: dict, group: list[dict], frames: range, features: FrameFeatures | None = None
-) -> np.ndarray:
+) -> Packed:
     """Prompt a group that shares an earliest prompt and return its [object, frame, h, w] masks over the frames.
 
     Frames from that prompt on are tracked forward and earlier ones backward, as a full track does. Each pass starts at
@@ -178,16 +245,18 @@ def propagate(
         # SAM skips a backward pass that starts at frame 0, so a span of frame 0 alone starts one frame later.
         start = max(min(frames.stop - 1, first), 1)
         passes.append((start, start - frames.start, True))
-    masks = np.zeros((len(group), len(frames), state["video_height"], state["video_width"]), bool)
+    width = state["video_width"]
+    bits = np.zeros((len(group), len(frames), state["video_height"], (width + 7) // 8), np.uint8)
     for start, count, reverse in passes:
         for frame, obj_ids, logits in predictor.propagate_in_video(state, start, count, reverse=reverse):
             if features is not None:
                 features.remember(state)
+            forget(predictor, state, frame, start, reverse)
             if frame not in frames:
                 continue
             for i, obj_id in enumerate(obj_ids):
-                masks[obj_id, frame - frames.start] = (logits[i, 0] > 0).cpu().numpy()
-    return masks
+                bits[obj_id, frame - frames.start] = np.packbits((logits[i, 0] > 0).cpu().numpy(), axis=-1)
+    return Packed(bits, width)
 
 
 def track(predictor: SAM2VideoPredictor, state: dict, objects: list[dict]) -> None:
@@ -205,8 +274,8 @@ def track(predictor: SAM2VideoPredictor, state: dict, objects: list[dict]) -> No
             flush=True,
         )
         masks = propagate(predictor, state, group, range(state["num_frames"]), features)
-        for obj, obj_masks in zip(group, masks, strict=True):
-            save(Path(obj["cache"]), obj_masks)
+        for obj, bits in zip(group, masks.bits, strict=True):
+            save(Path(obj["cache"]), Packed(bits, masks.width))
     # The caller keeps state alive while it assembles the full clip's masks.
     if features is not None:
         features.frames.clear()
@@ -351,7 +420,8 @@ def window(
     tracked = {}
     for indices in groups([objects[i] for i in chosen]):
         group = [chosen[j] for j in indices]
-        tracked.update(zip(group, propagate(predictor, state, [objects[i] for i in group], span), strict=True))
+        masks = propagate(predictor, state, [objects[i] for i in group], span)
+        tracked.update({i: masks.unpack(n) for n, i in enumerate(group)})
     seconds = time.monotonic() - started
     print(f"  tracked {len(chosen)} objects over frames {span.start}-{span.stop - 1} in {seconds:.1f}s")
     player = compare["player"] if compare else None
@@ -407,15 +477,13 @@ def main() -> None:
         with session(clip, offload_state=True) as (predictor, state, _):
             track(predictor, state, missing)
     print(f"  tracked {len(missing)} of {len(objects)} objects, the rest were cached")
-    _, first = load(Path(objects[0]["cache"]))
-    masks = np.empty((first.shape[0], len(objects), *first.shape[1:]), dtype=bool)
-    for i, obj in enumerate(objects):
-        masks[:, i] = first if i == 0 else load(Path(obj["cache"]))[1]
+    caches = [load_packed(Path(obj["cache"])) for obj in objects]
+    masks = Packed(np.stack([cache.bits for cache in caches], axis=1), caches[0].width)
     kinds = [obj["kind"] for obj in objects]
-    for kind, share in zip(kinds, masks.reshape(*masks.shape[:2], -1).any(axis=2).mean(axis=0), strict=True):
+    for kind, share in zip(kinds, masks.bits.any(axis=(2, 3)).mean(axis=0), strict=True):
         print(f"  {kind}: visible in {share:.0%} of frames")
     if compare := spec.get("compare"):
-        warn_losses(compare, objects, masks)
+        warn_losses(compare, objects, masks.shape, lambda frame: masks.unpack(frame, compare["player"]))
     save(out, masks, kinds=np.asarray(kinds))
 
 

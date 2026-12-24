@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 if find_spec("sam2"):
     import torch
     from sam2.sam2_video_predictor import SAM2VideoPredictor
+    from sam2.utils.misc import load_video_frames
 
     import track
     from corrections import ADDED, LOST
@@ -67,6 +68,34 @@ class FrameFeatures(unittest.TestCase):
         self.assertIs(cache.frames[0][1]["vision_pos_enc"], cache.frames[1][1]["vision_pos_enc"])
 
 
+@unittest.skipUnless(find_spec("sam2"), "the pinned SAM loader is installed in the local SAM venv")
+class TrackMemory(unittest.TestCase):
+    def test_frames_decoded_on_demand_match_sams_own_loader(self):
+        noise = np.random.default_rng(0).integers(0, 256, (3, 72, 128, 3), np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, pixels in enumerate(noise):
+                Image.fromarray(pixels).save(Path(tmp) / f"{i:05d}.jpg")
+            theirs, _, _ = load_video_frames(tmp, 64, offload_video_to_cpu=True)
+            ours = track.Frames(Path(tmp), 64)
+            self.assertEqual(len(ours), len(theirs))
+            for i, image in enumerate(theirs):
+                self.assertTrue(torch.equal(ours[i], image))
+
+    def test_forget_keeps_every_frame_a_later_one_reads(self):
+        predictor = mock.Mock(max_obj_ptrs_in_encoder=16)
+        memory = {}
+        state = {"output_dict_per_obj": {0: {"non_cond_frame_outputs": memory}}}
+        start, end = 20, 99
+        for reverse, order in ((False, range(start + 1, end + 1)), (True, range(start - 1, -1, -1))):
+            for frame in order:
+                back = range(frame + 1, frame + 16) if reverse else range(frame - 15, frame)
+                read = [f for f in back if f <= end and f != start and (reverse or f > start)]
+                self.assertLessEqual(set(read), set(memory))
+                memory[frame] = frame
+                track.forget(predictor, state, frame, start, reverse)
+        self.assertLess(len(memory), 50)
+
+
 @unittest.skipUnless(find_spec("sam2"), "track imports the pinned SAM predictor")
 class CorrectionWindow(unittest.TestCase):
     def test_top_edge_label_stays_visible_and_clear_of_the_raised_hand(self):
@@ -88,7 +117,7 @@ class CorrectionWindow(unittest.TestCase):
         tracked = np.stack([before, np.roll(before, 25, axis=1), before])
         with (
             tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(track, "propagate", return_value=[tracked]),
+            mock.patch.object(track, "propagate", return_value=track.Packed(np.packbits(tracked[None], axis=-1), 640)),
             mock.patch.object(track, "previous", return_value=[(2, before)]),
             contextlib.redirect_stdout(io.StringIO()) as log,
         ):
