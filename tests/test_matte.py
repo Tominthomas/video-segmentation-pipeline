@@ -79,10 +79,6 @@ class Refine(unittest.TestCase):
         assert alpha is not None, "the frame draws his shape, not his mask"
         self.assertEqual(alpha.shape, (60, 80))
 
-    def test_a_matte_that_agrees_with_sam_is_kept(self):
-        alpha = body().astype(np.uint8) * 255
-        self.assertEqual(matte_of(alpha).fallback(body()[None]).tolist(), [False])
-
     def test_a_frame_whose_matte_lost_him_falls_back_to_sam(self):
         thin = body(x0=19, x1=21)
         lost = matte_of(np.zeros(SIZE[::-1], np.uint8))

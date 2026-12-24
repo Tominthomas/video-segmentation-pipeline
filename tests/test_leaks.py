@@ -17,7 +17,8 @@ class Leaks(unittest.TestCase):
         content = Path(tmp.name)
         entry = {"id": "doe-2026-den-drive", "player": "Jane Doe", "title": "Drive", "url": "https://x.com/a/status/1"}
         junior = {**entry, "id": "jackson-2026-mem-block", "player": "Jaren Jackson Jr."}
-        (content / "clips-doe.json").write_text(json.dumps([entry, junior]))
+        fixture = json.loads((ROOT / "fixtures" / "clips.json").read_text())
+        (content / "clips-doe.json").write_text(json.dumps([entry, junior, *fixture]))
         (content / "judgments.json").write_text(json.dumps({"clips": {}}))
         (content / "approved").mkdir()
         (content / "approved" / "quill-2017-okc-drive.mp4").touch()
