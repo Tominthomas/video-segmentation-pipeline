@@ -40,6 +40,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import cache
 from itertools import pairwise, zip_longest
 from pathlib import Path
 from typing import IO, Any
@@ -245,6 +246,10 @@ class Artifacts:
         tmp = target.with_name(f".tmp-{target.name}")
         tmp.unlink(missing_ok=True)
         build(tmp)
+        # Forget the old recipe first, or a build killed between the swap and its record would pass the new file off as
+        # the old recipe's.
+        if self.ledger.pop(name, None):
+            self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
         tmp.replace(target)
         self.ledger[name] = recipe_hash
         self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
@@ -649,6 +654,13 @@ def model_code(script: Path, entry: str) -> str:
     return hashlib.sha256(json.dumps(sorted(reached.items())).encode()).hexdigest()
 
 
+@cache
+def file_sha256(path: Path, size: int, mtime_ns: int) -> str:  # noqa: ARG001 the stat is only the cache's key
+    """The file's sha256, read once per process while its size and mtime stay the same."""
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def matte_missing() -> str | None:
     """Why this machine can't matte, or None when MatAnyone 2 is installed at its pinned commit and weights."""
     if not MATTE_PYTHON.exists():
@@ -660,9 +672,9 @@ def matte_missing() -> str | None:
         return f"{MATANYONE} is not at commit {MATANYONE_COMMIT[:7]}"
     if not MATTE_WEIGHTS.exists():
         return f"no weights at {MATTE_WEIGHTS}"
-    with MATTE_WEIGHTS.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != MATTE_WEIGHTS_SHA256:
-            return f"{MATTE_WEIGHTS} does not match sha256 {MATTE_WEIGHTS_SHA256[:8]}"
+    stat = MATTE_WEIGHTS.stat()
+    if file_sha256(MATTE_WEIGHTS, stat.st_size, stat.st_mtime_ns) != MATTE_WEIGHTS_SHA256:
+        return f"{MATTE_WEIGHTS} does not match sha256 {MATTE_WEIGHTS_SHA256[:8]}"
     return None
 
 
@@ -690,6 +702,24 @@ def detail_step(clip: Clip, art: Artifacts, source: Path, spec: dict, out: Path)
         f.write(f"{time.strftime('%X')} finished the detail pass in {time.monotonic() - started:.1f}s\n")
 
 
+def auto_shape(clip: Clip, art: Artifacts, spec: dict) -> dict:
+    """The clip's shape.json, {"shape", "share"}: the pass "auto" picks and the size it went by."""
+
+    def made() -> Path:
+        return art.make(
+            "shape.json",
+            [model_code(DETAIL, "choose_main"), art.ledger["masks.npz"], spec],
+            lambda out: venv_step(clip, DETAIL, art.folder / "masks.npz", spec, out, flags=("--choose",)),
+        )
+
+    try:
+        return json.loads(made().read_text())
+    except ValueError:
+        # It takes seconds to make, so an unreadable one is made again instead of failing every build until deleted.
+        (art.folder / "shape.json").unlink()
+        return json.loads(made().read_text())
+
+
 def shape_of(clip: Clip, art: Artifacts, render: dict) -> str:
     """How the mystery player is drawn: the track spec's "shape", "auto" resolved by his size, or "sam" without one
     mystery player."""
@@ -700,11 +730,7 @@ def shape_of(clip: Clip, art: Artifacts, render: dict) -> str:
         return "sam"
     if shape != "auto":
         return shape
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "shape.json"
-        spec = {"mystery": render["mystery"][0], "frames": render.get("frames")}
-        venv_step(clip, DETAIL, art.folder / "masks.npz", spec, out, flags=("--choose",))
-        chosen = json.loads(out.read_text())
+    chosen = auto_shape(clip, art, {"mystery": render["mystery"][0], "frames": render.get("frames")})
     print(f"  shape: {chosen['shape']}, by his median height, {chosen['share']:.0%} of the clip's")
     return chosen["shape"]
 
