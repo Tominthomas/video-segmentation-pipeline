@@ -112,6 +112,8 @@ MIN_FREE = int(os.environ.get("BAGWORK_MIN_FREE", "30"))
 # The best rendition fetch downloads. add reports its size, so a source is judged by what the build will use. A direct
 # link to a video file reports no height, so it falls through to the file itself.
 FETCH_FORMAT = "bv*[height<=1080]+ba/b[height<=1080]/b"
+# How far, in seconds, a video's length may be from the length asked for.
+LENGTH_TOLERANCE = 0.25
 SCENE_SCORE_CUT = 0.4
 TOOLS = ("ffmpeg", "ffprobe", "yt-dlp")
 
@@ -237,19 +239,27 @@ class Artifacts:
         self.ledger_path = folder / "build.json"
         self.ledger = json.loads(self.ledger_path.read_text()) if self.ledger_path.exists() else {}
 
+    def current(self, name: str, recipe: list) -> bool:
+        return (self.folder / name).exists() and self.ledger.get(name) == recipe_key(recipe)
+
     def make(self, name: str, recipe: list, build) -> Path:
         target = self.folder / name
-        recipe_hash = recipe_key(recipe)
-        if target.exists() and self.ledger.get(name) == recipe_hash:
+        if self.current(name, recipe):
             return target
         tmp = target.with_name(f".tmp-{target.name}")
         tmp.unlink(missing_ok=True)
         build(tmp)
         tmp.replace(target)
-        self.ledger[name] = recipe_hash
+        self.ledger[name] = recipe_key(recipe)
         self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
         print(f"  built {name}")
         return target
+
+    def clear(self) -> None:
+        """Forget every artifact, and delete the object masks, which are current for as long as they exist."""
+        shutil.rmtree(self.folder / "objects", ignore_errors=True)
+        self.ledger = {}
+        self.ledger_path.write_text("{}")
 
 
 def fetch(clip: Clip, out: Path) -> None:
@@ -272,6 +282,26 @@ def fetch(clip: Clip, out: Path) -> None:
             clip.url,
         ]
     )
+    if problem := short_window(clip, out):
+        sys.exit(
+            f"{clip.id}: {problem}. Either the download was cut off, so run it again, or the window runs past the end "
+            "of the video"
+        )
+
+
+def short_window(clip: Clip, source: Path) -> str | None:
+    """What a fetched window asked for and what arrived, if its video is short, or None. yt-dlp and ffmpeg exit 0 when
+    the connection drops partway. The audio can still be whole, so only the video stream's length counts."""
+    if clip.start is None or clip.end is None:
+        return None
+    info = probe(source)
+    lengths = [
+        s.get("duration", info["format"].get("duration", 0)) for s in info["streams"] if s["codec_type"] == "video"
+    ]
+    wanted, got = clip.end - clip.start, float(lengths[0]) if lengths else 0.0
+    if wanted - got <= LENGTH_TOLERANCE:
+        return None
+    return f"asked for {wanted:.2f}s of video, {clip.start}s to {clip.end}s, and got {got:.2f}s"
 
 
 def encode(src: Path, out: Path, vf: str, audio: bool) -> None:
@@ -895,7 +925,7 @@ def verify(outputs: dict[str, Path], lengths: dict[str, float]) -> list[str]:
         tags = info["format"].get("tags", {})
         if len(video) != 1 or video[0]["height"] != HEIGHT:
             problems.append(f"{name}: expected one {HEIGHT}p video stream")
-        if abs(duration - lengths[name]) > 0.25:
+        if abs(duration - lengths[name]) > LENGTH_TOLERANCE:
             problems.append(f"{name}: duration {duration:.2f}s, expected {lengths[name]:.2f}s")
         if name != "clip.mp4" and audio:
             problems.append(f"{name}: clue variants must have no audio")
@@ -911,7 +941,12 @@ def normalized(clip: Clip) -> tuple[Artifacts, Path, Path]:
     folder = MEDIA / "clips" / clip.id
     folder.mkdir(parents=True, exist_ok=True)
     art = Artifacts(folder)
-    source = art.make("source.mp4", [clip.url, clip.start, clip.end], lambda out: fetch(clip, out))
+    window = [clip.url, clip.start, clip.end]
+    if art.current("source.mp4", window) and (problem := short_window(clip, folder / "source.mp4")):
+        # Every other recipe holds source.mp4's recipe, not its content, so a new fetch alone would leave them current.
+        print(f"  fetching again, the cached source.mp4 is short: {problem}")
+        art.clear()
+    source = art.make("source.mp4", window, lambda out: fetch(clip, out))
     video = art.make(
         "clip.mp4",
         ["clip", SCALE, ENCODE, art.ledger["source.mp4"]],

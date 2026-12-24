@@ -86,6 +86,57 @@ class SamPins(unittest.TestCase):
             self.assertIn("has torch @ file:///src/torch", str(sam_missing(editable)))
 
 
+class ShortFetch(unittest.TestCase):
+    """The download and ffprobe are faked. A file's content is its video's length, and its audio is always whole."""
+
+    def setUp(self):
+        media = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, media)
+        self.folder = media / "clips" / "c"
+        self.clip = clips.Clip(id="c", player="p", title="t", url="u", start=6.0, end=12.6)
+        fakes = {"MEDIA": media, "run": self.download, "probe": self.probe, "encode": self.encode}
+        for name, fake in fakes.items():
+            patch = mock.patch.object(clips, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def download(self, cmd: list[str]) -> str:
+        Path(cmd[cmd.index("-o") + 1]).write_text(self.arrives)
+        return ""
+
+    def probe(self, path: Path) -> dict:
+        streams = [{"codec_type": "audio", "duration": "6.6"}, {"codec_type": "video", "duration": path.read_text()}]
+        return {"streams": streams, "format": {"duration": "6.6"}}
+
+    def encode(self, src: Path, out: Path, *_args, **_options) -> None:
+        shutil.copy(src, out)
+
+    def fetch(self, arrives: str, clip: clips.Clip | None = None) -> str:
+        """Fetch and encode the clip, and return the length of the video in its clip.mp4."""
+        self.arrives = arrives
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, _, video = clips.normalized(clip or self.clip)
+        return video.read_text()
+
+    def test_a_short_window_is_refused_and_the_next_run_recovers(self):
+        with self.assertRaisesRegex(SystemExit, r"asked for 6\.60s of video, 6\.0s to 12\.6s, and got 0\.47s"):
+            self.fetch("0.467")
+        self.assertFalse((self.folder / "source.mp4").exists())
+        self.assertEqual(self.fetch("6.53"), "6.53")
+
+    def test_a_short_cached_source_is_fetched_again_with_everything_made_from_it(self):
+        with mock.patch.object(clips, "short_window", return_value=None):
+            self.assertEqual(self.fetch("0.467"), "0.467")
+        masks = self.folder / "objects" / "a.npz"
+        masks.parent.mkdir()
+        masks.touch()
+        self.assertEqual(self.fetch("6.6"), "6.6")
+        self.assertFalse(masks.exists())
+
+    def test_a_whole_video_has_no_expected_length(self):
+        self.assertEqual(self.fetch("0.467", clips.Clip(id="c", player="p", title="t", url="u")), "0.467")
+
+
 class ShapeRecipes(unittest.TestCase):
     def setUp(self):
         tmp = Path(tempfile.mkdtemp())
