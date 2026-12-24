@@ -257,9 +257,10 @@ class Artifacts:
 
     def clear(self) -> None:
         """Forget every artifact, and delete the object masks, which are current for as long as they exist."""
-        shutil.rmtree(self.folder / "objects", ignore_errors=True)
+        if (objects := self.folder / "objects").exists():
+            shutil.rmtree(objects)
         self.ledger = {}
-        self.ledger_path.write_text("{}")
+        self.ledger_path.unlink(missing_ok=True)
 
 
 def fetch(clip: Clip, out: Path) -> None:
@@ -299,7 +300,7 @@ def short_window(clip: Clip, source: Path) -> str | None:
         s.get("duration", info["format"].get("duration", 0)) for s in info["streams"] if s["codec_type"] == "video"
     ]
     wanted, got = clip.end - clip.start, float(lengths[0]) if lengths else 0.0
-    if wanted - got <= LENGTH_TOLERANCE:
+    if lengths and wanted - got <= LENGTH_TOLERANCE:
         return None
     return f"asked for {wanted:.2f}s of video, {clip.start}s to {clip.end}s, and got {got:.2f}s"
 
