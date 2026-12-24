@@ -1028,7 +1028,7 @@ SCRATCH = (
 )
 
 
-def clean(clips: list[Clip]) -> None:
+def clean(clips: list[Clip]) -> bool:
     """Delete each clip's SCRATCH. Its footage, masks, model passes and silhouette.mp4 stay."""
     for clip in clips:
         freed = 0
@@ -1040,6 +1040,7 @@ def clean(clips: list[Clip]) -> None:
                 freed += path.stat().st_size
                 path.unlink()
         print(f"{clip.id}: freed {freed / 1e6:.1f} MB")
+    return True
 
 
 def remember_player(art: Artifacts, objects: list[dict], mystery: list[int]) -> None:
@@ -1442,12 +1443,12 @@ def main() -> None:
         if unknown:
             sys.exit(f"unknown clip ids: {', '.join(sorted(unknown))}")
         clips = [c for c in clips if c.id in args.ids]
-    if args.command == "clean":
-        clean(clips)
-        return
-    if args.command == "approve":
-        sys.exit(0 if approve(clips, Path(content) / "approved") else 1)
-    sys.exit(0 if build(clips) else 1)
+    many_clips = {
+        "approve": lambda clips: approve(clips, Path(content) / "approved"),
+        "build": build,
+        "clean": clean,
+    }
+    sys.exit(0 if many_clips[args.command](clips) else 1)
 
 
 if __name__ == "__main__":
