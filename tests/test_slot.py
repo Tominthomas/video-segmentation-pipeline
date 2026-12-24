@@ -174,11 +174,11 @@ class Slot(SlotCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def waiter(self, name: str, *, quick: bool = False) -> threading.Thread:
+    def waiter(self, name: str, *, quick: bool = False, resumed: bool = False) -> threading.Thread:
         """Start a thread that waits for the slot, notes its name once it holds it, and return once it is in line."""
 
         def wait():
-            with sam_slot(CLIP, name, quick=quick):
+            with sam_slot(CLIP, name, quick=quick, resumed=resumed):
                 self.order.append(name)
 
         queued = len(self.tickets())
@@ -213,6 +213,16 @@ class Slot(SlotCase):
         quick.join(10)
         batch.join(10)
         self.assertEqual(self.order, ["build", "window"])
+
+    def test_a_paused_build_lets_a_quick_check_in_and_resumes_before_an_older_build(self):
+        with sam_slot(CLIP, "build"):
+            self.assertFalse(clips.quick_waiting())
+            threads = [self.waiter("other build"), self.waiter("preview", quick=True)]
+            self.assertTrue(clips.quick_waiting())
+            threads.append(self.waiter("resumed build", resumed=True))
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(self.order, ["preview", "resumed build", "other build"])
 
     def test_a_legacy_waiter_keeps_the_queue_in_arrival_order(self):
         self.queue.mkdir()

@@ -10,6 +10,8 @@ track.json lists objects as {"kind", "prompts", "cache"}. Each prompt is {"frame
 add "box" [x0, y0, x1, y1]. The first places the object and later ones pull its mask back after it drifts.
 "cache" is the object's own mask file, named by clips.py from a hash of its prompts, so an unchanged object is
 never tracked again.
+A build's track.json also names a "paused" file. When a short check waits for the SAM slot, the build saves its
+progress there and exits with clips.PAUSED, and the next run with the same track.json carries on from it.
 On the Apple GPU, a build with several prompt groups reuses the image encoder's work across groups when
 memory permits. Tracking memory stays separate for each object.
 """
@@ -29,7 +31,7 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 from sam2.sam2_video_predictor import SAM2VideoPredictor
 
-from clips import MIN_FREE, free_memory
+from clips import MIN_FREE, PAUSED, free_memory, quick_waiting
 from corrections import WARN_LOSS, loss, mark, previous, warn_losses
 from silhouette import TINTS, load
 
@@ -45,6 +47,21 @@ COLUMNS = 3
 # Leave room for a large track (docs/SPEC.md#tracking-model) before retaining any extra feature maps.
 TRACK_RESERVE = 10 * 1024**3
 FEATURE_BYTES = 2 * 1024**3
+# A build holds the slot at least this many seconds before it pauses for a short check, so reloading SAM stays a small
+# share of its time.
+MIN_TURN = 60
+# The state SAM keeps per object, everything a paused track needs besides the frames and their image features.
+OBJECT_STATE = (
+    "point_inputs_per_obj",
+    "mask_inputs_per_obj",
+    "obj_id_to_idx",
+    "obj_idx_to_id",
+    "obj_ids",
+    "output_dict_per_obj",
+    "temp_output_dict_per_obj",
+    "frames_tracked_per_obj",
+    "constants",
+)
 
 
 def save(path: Path, masks: np.ndarray, **extra) -> None:
@@ -157,8 +174,58 @@ def groups(objects: list[dict]) -> list[list[int]]:
     return [list(group) for _, group in groupby(order, key=lambda i: first_frame(objects[i]))]
 
 
+class Turn:
+    """A build's turn on the SAM slot. It ends early when a short check is waiting, by saving the group's progress to
+    path and exiting with PAUSED. The next run's first group is the same one, since finished groups are cached."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.started = time.monotonic()
+        self.parent = os.getppid()
+
+    def over(self) -> bool:
+        # With the build that started it gone, no one would resume, so an orphan runs on and caches its objects.
+        return time.monotonic() - self.started >= MIN_TURN and os.getppid() == self.parent and quick_waiting()
+
+    def pause(self, predictor: SAM2VideoPredictor, state: dict, masks: np.ndarray, passes: list) -> None:
+        """Save what the remaining (start, count, reverse) passes read, then exit."""
+        # SAM looks back at most this many frames from the one it is on. A later backward pass starts beside frames
+        # the forward pass tracked, so each pass's start counts.
+        reach = max(predictor.num_maskmem, predictor.max_obj_ptrs_in_encoder)
+        for outputs in state["output_dict_per_obj"].values():
+            tracked = outputs["non_cond_frame_outputs"]
+            for frame in [f for f in tracked if all(abs(f - start) > reach for start, _, _ in passes)]:
+                del tracked[frame]
+        if state["device"].type == "mps":
+            # An offloaded state's copies to the CPU may still be in flight.
+            torch.mps.synchronize()
+        progress = {
+            "state": {k: state[k] for k in OBJECT_STATE},
+            "masks": torch.from_numpy(np.packbits(masks, axis=-1)),
+            "passes": passes,
+        }
+        torch.save(progress, self.path)
+        print(f"paused for a short check before frame {passes[0][0]}", file=sys.stderr, flush=True)
+        sys.exit(PAUSED)
+
+    def resume(self, state: dict) -> tuple[np.ndarray, list] | None:
+        """Restore a paused group into state and return its masks so far and its remaining passes, if one paused."""
+        if not self.path.exists():
+            return None
+        progress = torch.load(self.path)
+        self.path.unlink()
+        state.update(progress["state"])
+        masks = np.unpackbits(progress["masks"].numpy(), axis=-1, count=state["video_width"]).astype(bool)
+        return masks, progress["passes"]
+
+
 def propagate(
-    predictor: SAM2VideoPredictor, state: dict, group: list[dict], frames: range, features: FrameFeatures | None = None
+    predictor: SAM2VideoPredictor,
+    state: dict,
+    group: list[dict],
+    frames: range,
+    features: FrameFeatures | None = None,
+    turn: Turn | None = None,
 ) -> np.ndarray:
     """Prompt a group that shares an earliest prompt and return its [object, frame, h, w] masks over the frames.
 
@@ -167,9 +234,31 @@ def propagate(
     only in the memory it starts with.
     """
     predictor.reset_state(state)
-    for obj_id, obj in enumerate(group):
-        add_prompts(predictor, state, obj_id, obj, features)
-    first = first_frame(group[0])
+    if turn and (progress := turn.resume(state)):
+        masks, passes = progress
+    else:
+        for obj_id, obj in enumerate(group):
+            add_prompts(predictor, state, obj_id, obj, features)
+        masks = np.zeros((len(group), len(frames), state["video_height"], state["video_width"]), bool)
+        passes = plan_passes(first_frame(group[0]), frames)
+    while passes:
+        start, count, reverse = passes.pop(0)
+        for frame, obj_ids, logits in predictor.propagate_in_video(state, start, count, reverse=reverse):
+            if features is not None:
+                features.remember(state)
+            if frame in frames:
+                for i, obj_id in enumerate(obj_ids):
+                    masks[obj_id, frame - frames.start] = (logits[i, 0] > 0).cpu().numpy()
+            rest = (frame + (-1 if reverse else 1), count - abs(frame - start) - 1, reverse)
+            # SAM skips a backward pass that starts at frame 0, so frame 0 stays with the frame before it.
+            resumable = rest[1] >= 0 and not (reverse and rest[0] == 0)
+            if turn and resumable and turn.over():
+                turn.pause(predictor, state, masks, [rest, *passes])
+    return masks
+
+
+def plan_passes(first: int, frames: range) -> list[tuple[int, int, bool]]:
+    """The (start, count, reverse) passes that track the frames from a group's earliest prompt."""
     passes = []
     if frames.stop > first:
         start = max(frames.start, first)
@@ -178,19 +267,10 @@ def propagate(
         # SAM skips a backward pass that starts at frame 0, so a span of frame 0 alone starts one frame later.
         start = max(min(frames.stop - 1, first), 1)
         passes.append((start, start - frames.start, True))
-    masks = np.zeros((len(group), len(frames), state["video_height"], state["video_width"]), bool)
-    for start, count, reverse in passes:
-        for frame, obj_ids, logits in predictor.propagate_in_video(state, start, count, reverse=reverse):
-            if features is not None:
-                features.remember(state)
-            if frame not in frames:
-                continue
-            for i, obj_id in enumerate(obj_ids):
-                masks[obj_id, frame - frames.start] = (logits[i, 0] > 0).cpu().numpy()
-    return masks
+    return passes
 
 
-def track(predictor: SAM2VideoPredictor, state: dict, objects: list[dict]) -> None:
+def track(predictor: SAM2VideoPredictor, state: dict, objects: list[dict], turn: Turn) -> None:
     """Track each object and write its [frame, h, w] masks to its cache file as soon as its group finishes."""
     found = groups(objects)
     budget = feature_budget() if len(found) > 1 and state["device"].type == "mps" else 0
@@ -204,7 +284,7 @@ def track(predictor: SAM2VideoPredictor, state: dict, objects: list[dict]) -> No
             file=sys.stderr,
             flush=True,
         )
-        masks = propagate(predictor, state, group, range(state["num_frames"]), features)
+        masks = propagate(predictor, state, group, range(state["num_frames"]), features, turn)
         for obj, obj_masks in zip(group, masks, strict=True):
             save(Path(obj["cache"]), obj_masks)
     # The caller keeps state alive while it assembles the full clip's masks.
@@ -404,8 +484,9 @@ def main() -> None:
         return
     missing = [obj for obj in objects if not Path(obj["cache"]).exists()]
     if missing:
+        turn = Turn(Path(spec["paused"]))
         with session(clip, offload_state=True) as (predictor, state, _):
-            track(predictor, state, missing)
+            track(predictor, state, missing, turn)
     print(f"  tracked {len(missing)} of {len(objects)} objects, the rest were cached")
     _, first = load(Path(objects[0]["cache"]))
     masks = np.empty((first.shape[0], len(objects), *first.shape[1:]), dtype=bool)
