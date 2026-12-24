@@ -6,6 +6,7 @@
   python3 clips.py build [--manifest FILE] [id ...]    fetch, track, render the silhouette, verify
   python3 clips.py approve [--manifest FILE] id ...    check each silhouette.mp4 against Bagwork's render contract,
                                                        then copy it to $BAGWORK_CONTENT/approved/<id>.mp4
+  python3 clips.py clean [--manifest FILE] id ...      delete a finished clip's sheets and previews to free disk
   python3 clips.py preview [--manifest FILE] id        each prompt's mask, before a full track
   python3 clips.py window [--manifest FILE] id --frames 140-170:3 --objects 11
                                                                 objects tracked over a few frames, to check a refine
@@ -1012,6 +1013,35 @@ def approve(clips: list[Clip], approved: Path) -> bool:
     return ok
 
 
+# What clean deletes: the sheets, previews and clue variants no later step reads. A rebuild or the command that made
+# one makes it again from what stays, with no download and no tracking.
+SCRATCH = (
+    "contact.png",
+    "crops.png",
+    "detail.png",
+    "preview",
+    "proposals",
+    "review",
+    "review.html",
+    "window.png",
+    *(f"{name}.mp4" for name in FILTERS),
+)
+
+
+def clean(clips: list[Clip]) -> None:
+    """Delete each clip's SCRATCH. Its footage, masks, model passes and silhouette.mp4 stay."""
+    for clip in clips:
+        freed = 0
+        for path in (MEDIA / "clips" / clip.id / name for name in SCRATCH):
+            if path.is_dir():
+                freed += sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+                shutil.rmtree(path)
+            elif path.exists():
+                freed += path.stat().st_size
+                path.unlink()
+        print(f"{clip.id}: freed {freed / 1e6:.1f} MB")
+
+
 def remember_player(art: Artifacts, objects: list[dict], mystery: list[int]) -> None:
     """Keep the previous player cache identifiable when several prompts change together."""
     player = None
@@ -1337,6 +1367,9 @@ def command_line() -> argparse.ArgumentParser:
     build_cmd = sub.add_parser("build")
     build_cmd.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
     build_cmd.add_argument("ids", nargs="*")
+    clean_cmd = sub.add_parser("clean")
+    clean_cmd.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
+    clean_cmd.add_argument("ids", nargs="+")
     approve_cmd = sub.add_parser("approve")
     approve_cmd.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
     approve_cmd.add_argument("ids", nargs="+")
@@ -1409,6 +1442,9 @@ def main() -> None:
         if unknown:
             sys.exit(f"unknown clip ids: {', '.join(sorted(unknown))}")
         clips = [c for c in clips if c.id in args.ids]
+    if args.command == "clean":
+        clean(clips)
+        return
     if args.command == "approve":
         sys.exit(0 if approve(clips, Path(content) / "approved") else 1)
     sys.exit(0 if build(clips) else 1)
