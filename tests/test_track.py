@@ -78,6 +78,7 @@ class SavedFeatures(unittest.TestCase):
             def __init__(self):
                 torch.nn.Module.__init__(self)
                 self.num_feature_levels = 2
+                self.layer = torch.nn.Parameter(torch.ones(2, 2), requires_grad=False)
                 self.encoded = []
 
             def forward_image(self, img_batch):
@@ -129,6 +130,11 @@ class SavedFeatures(unittest.TestCase):
         for a, b in zip(first, second, strict=True):
             self.assertEqual(a.dtype, b.dtype)
             self.assertTrue(torch.equal(a, b))
+
+    def test_new_weights_under_the_same_model_name_miss(self):
+        self.run_over((1,))
+        self.predictor.layer.add_(1)
+        self.assertEqual(self.run_over((1,))[0], [1])
 
     def test_frames_shared_across_groups_come_from_disk_once(self):
         self.run_over((1, 2, 3))

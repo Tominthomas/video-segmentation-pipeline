@@ -27,11 +27,11 @@ FLOOR = 4 * 10**9
 PENDING = 2
 
 
-def clip_key(clip: Path, device: str) -> str:
-    """A name for everything but a frame's own JPEG that decides its features: the clip, the model and the code that
-    feeds it, the pinned packages, and the system and device that run it."""
+def clip_key(clip: Path, device: str, weights: bytes) -> str:
+    """A name for everything but a frame's own JPEG that decides its features: the clip, the model's weights and the
+    code that feeds it, the pinned packages, and the system and device that run it."""
     parts = [clip.read_bytes(), model_code(TRACK, "session").encode(), SAM_PINS.read_bytes()]
-    parts += [platform().encode(), device.encode()]
+    parts += [platform().encode(), device.encode(), weights]
     return hashlib.sha256(b"".join(hashlib.sha256(part).digest() for part in parts)).hexdigest()[:16]
 
 
@@ -91,7 +91,10 @@ class FeatureCache:
             shutil.rmtree(folder)
             self.used -= freed
             short -= freed
-        return short <= 0
+        if self.used + size > self.cap:
+            return False
+        # Something else, such as a local Time Machine snapshot, can hold on to the space of a deleted file.
+        return shutil.disk_usage(self.folder).free - size >= self.floor
 
     def load(self, frame: Path) -> list[np.ndarray] | None:
         try:
@@ -103,23 +106,24 @@ class FeatureCache:
         """Queue the frame for the writer thread."""
         self.settle(PENDING - 1)
         if self.writing:
-            self.writes.append(self.writer.submit(self.write, self.file(frame), arrays))
+            self.writes.append(self.writer.submit(self.write, frame, arrays))
 
     def file(self, frame: Path) -> Path:
         return self.folder / hashlib.sha256(frame.read_bytes()).hexdigest()[:32]
 
-    def write(self, file: Path, arrays: list[np.ndarray]) -> None:
-        blob = pack(arrays)
+    def write(self, frame: Path, arrays: list[np.ndarray]) -> None:
+        file, blob = self.file(frame), pack(arrays)
         if not self.make_room(len(blob)):
             self.writing = False
             return
+        replaced = file.stat().st_size if file.exists() else 0
         tmp = file.with_suffix(".tmp")
         try:
             tmp.write_bytes(blob)
             tmp.replace(file)
         finally:
             tmp.unlink(missing_ok=True)
-        self.used += len(blob)
+        self.used += len(blob) - replaced
 
     def settle(self, pending: int) -> None:
         """Wait until at most this many writes are unfinished."""

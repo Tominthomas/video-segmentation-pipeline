@@ -144,8 +144,10 @@ def saved_features(predictor: SAM2VideoPredictor, state: dict, clip: Path):
     A frame read from disk lands in cached_features just as SAM leaves one it encoded, so FrameFeatures works the same
     on both. Frame zero is encoded by every run, because init_state warms up on it.
     """
+    # The first number of each layer tells two sets of weights apart without hashing hundreds of megabytes.
+    weights = torch.cat([layer.flatten()[:1] for layer in predictor.parameters()]).cpu().numpy().tobytes()
     try:
-        cache = FeatureCache(clip_key(clip, state["device"].type)) if CAP else None
+        cache = FeatureCache(clip_key(clip, state["device"].type, weights)) if CAP else None
     except OSError as error:
         print(f"not saving frame features: {error}", file=sys.stderr, flush=True)
         cache = None

@@ -67,9 +67,9 @@ On 2026-12-14 the M4 tracked four objects in a 16-frame excerpt of the public re
 
 ### Frame features on disk
 
-A prompt fix tracks its object over the whole clip again, on frames SAM has already encoded. `track.py` keeps each frame's feature maps in `~/.cache/bagwork/sam-features`, shared by every worktree, and full tracks, windows and previews read them back. The detail pass doesn't, because its crops change with the player's mask. Only the job that holds the SAM slot runs `track.py` with a model, so the cache has no lock.
+A prompt fix tracks its object over the whole clip again, on frames SAM has already encoded. `track.py` keeps each frame's feature maps in `~/.cache/bagwork/sam-features`, shared by every worktree, and full tracks, windows and previews read them back. Every run still encodes frame zero as SAM starts. The detail pass doesn't, because its crops change with the player's mask. Only the job that holds the SAM slot runs `track.py` with a model, so the cache has no lock.
 
-**Key.** A clip's folder is named by a hash of `clip.mp4`, the code that `session` in `track.py` reaches, `sam-requirements.txt`, the device and the operating system version. A frame's file is named by a hash of its JPEG. A change to any of them misses.
+**Key.** A clip's folder is named by a hash of `clip.mp4`, the first number in each layer of the loaded weights, the code that `session` in `track.py` reaches, `sam-requirements.txt`, the device and the operating system version. A frame's file is named by a hash of its JPEG. A change to any of them misses.
 
 **File.** Zstd level 1 over byte-shuffled maps, which is lossless and takes 6.14 MB a frame against 10.49 raw. One background thread compresses and writes, with at most two frames waiting. A file is written beside its final name and then renamed. Zstd's checksum turns a damaged file into a miss.
 

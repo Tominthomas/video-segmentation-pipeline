@@ -26,10 +26,14 @@ class Cache(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = self.tmp / "cache"
-        self.free = ROOMY
-        usage = mock.patch.object(feature_cache.shutil, "disk_usage", side_effect=lambda _: mock.Mock(free=self.free))
+        # The free space with the cache empty, and what deleting a clip fails to give back.
+        self.disk, self.stuck = ROOMY, 0
+        usage = mock.patch.object(feature_cache.shutil, "disk_usage", side_effect=lambda _: mock.Mock(free=self.free()))
         self.enterContext(usage)
         self.log = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def free(self) -> int:
+        return self.disk - self.stuck - sum(file.stat().st_size for file in self.root.glob("*/*"))
 
     def frame(self, n: int) -> Path:
         path = self.tmp / f"{n:05d}.jpg"
@@ -101,7 +105,7 @@ class Cache(unittest.TestCase):
     def test_a_low_disk_takes_the_space_back_and_stops_writes_but_not_reads(self):
         self.fill("other", range(2), used_at=1)
         self.fill("clip", range(1))
-        self.free = 4 * FRAME_BYTES
+        self.disk = 7 * FRAME_BYTES
         cache = self.open("clip", floor=5 * FRAME_BYTES + FRAME_BYTES // 2)
         self.assertEqual(self.held(), {"clip": 1})
         # Removing the other clip freed enough to get back over the floor, but not for one more frame.
@@ -111,6 +115,19 @@ class Cache(unittest.TestCase):
         self.assertFalse(cache.writing)
         self.assertEqual(self.held(), {"clip": 1})
         self.assertIsNotNone(cache.load(self.frame(0)))
+
+    def test_space_that_eviction_does_not_give_back_is_not_written_to(self):
+        self.fill("other", range(2), used_at=1)
+        self.disk, self.stuck = 6 * FRAME_BYTES, 2 * FRAME_BYTES
+        self.fill("clip", range(1), floor=3 * FRAME_BYTES + FRAME_BYTES // 2)
+        self.assertEqual(self.held(), {"clip": 0})
+
+    def test_a_replaced_file_counts_once(self):
+        cache = self.open("clip")
+        for _ in range(3):
+            cache.save(self.frame(0), self.maps(0))
+        cache.close()
+        self.assertEqual(cache.used, self.disk - self.free())
 
     def test_a_full_disk_stops_writing_and_leaves_no_partial_file(self):
         cache = self.open("clip")
@@ -150,13 +167,26 @@ cache.close()
     def test_the_key_follows_the_clip_the_model_the_pins_and_the_device(self):
         clip, pins, script = self.tmp / "clip.mp4", self.tmp / "pins.txt", self.tmp / "track.py"
 
-        def key(video: bytes = b"video", pinned: str = "torch==1", model: str = "large", device: str = "mps") -> str:
+        def key(
+            video: bytes = b"video",
+            pinned: str = "torch==1",
+            model: str = "large",
+            device: str = "mps",
+            weights: bytes = b"1",
+        ) -> str:
             clip.write_bytes(video)
             pins.write_text(pinned)
             script.write_text(f"MODEL = {model!r}\ndef session():\n    return MODEL\n")
-            return feature_cache.clip_key(clip, device)
+            return feature_cache.clip_key(clip, device, weights)
 
         with mock.patch.multiple(feature_cache, SAM_PINS=pins, TRACK=script):
-            keys = [key(), key(video=b"cut"), key(pinned="torch==2"), key(model="small"), key(device="cpu")]
-            self.assertEqual(len(set(keys)), 5)
+            keys = [
+                key(),
+                key(video=b"cut"),
+                key(pinned="torch==2"),
+                key(model="small"),
+                key(device="cpu"),
+                key(weights=b"2"),
+            ]
+            self.assertEqual(len(set(keys)), 6)
             self.assertEqual(key(), keys[0])
