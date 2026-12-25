@@ -52,7 +52,7 @@ The pipeline runs on a Mac with Apple Silicon, where SAM uses the Apple GPU. On 
 	SAM2_BUILD_CUDA=0 $S/venv/bin/pip install --no-deps -r sam-requirements.txt
 	```
 
-	`--no-deps` holds every package to its pin. Before each step that uses the venv, `clips.py` checks the venv against `sam-requirements.txt` and stops at the first package that differs. The SAM 2.1 large weights download from Hugging Face on the first track.
+	`--no-deps` holds every package to its pin. Before each step that uses the venv, `clips.py` checks the venv against `sam-requirements.txt` and stops at the first package that differs. The SAM 2.1 large weights download from Hugging Face on the first run that loads SAM. Later runs use that copy and send no request.
 
 3. Optionally, install matting. [docs/SPEC.md](docs/SPEC.md#matting) has the steps. MatAnyone 2 allows non-commercial use only. Without it, a clip that would use the matte draws SAM's shape, and the build says why.
 
@@ -132,6 +132,7 @@ Click **Preview clip** and play the silhouette to check the motion. The preview 
 |---|---|
 | `clips.py` | the command line, the artifact cache, the SAM slot and the render contract |
 | `track.py` | tracks every object through the clip with SAM 2.1 and writes `masks.npz` |
+| `sam.py` | loads SAM 2.1 for `track.py` and `detail.py` |
 | `matte.py` | mattes the player to guess with MatAnyone 2 on a crop of the full-resolution source |
 | `detail.py` | runs SAM 2.1 again on a zoomed crop that follows the player to guess |
 | `silhouette.py` | plans the crop and draws each frame from the masks |

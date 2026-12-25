@@ -53,6 +53,8 @@ Tracking and the detail pass use SAM 2.1 large. A comparison on 2026-11-15 built
 
 His shape differs little between small and large: their masks agree at a median IoU of 0.90 to 0.99 per clip. The ball is where large earns its time. No model drew the frame after a camera flash right, and on the clips drawn by the matte the matte's seed frames changed the final more than the model did. SAM 3.1 ran through a port of its tracker to the Apple GPU. Prompting its objects as one group drew players 35 to 58% too small, so each object ran alone, which is most of its time.
 
+**Weights.** `load_predictor` in `sam.py` pins the Hugging Face commit the weights come from. A finished download of that commit loads with no request, so a slow or dead network can't hold up a run that has the SAM slot, and a new upstream file can't change the masks under the same `TRACK_VERSION`. Without a finished copy, the first run downloads that commit. A change of `MODEL_COMMIT` that changes the weights needs a bump of `TRACK_VERSION`.
+
 ### Sharing frames across prompt groups
 
 Objects with different first prompt frames run in separate groups so each group can start tracking forward and backward from its own prompt. SAM resets the objects between groups. Its image encoder sees the same pixels in each group, but the pinned predictor normally keeps features for just the last frame.
@@ -374,4 +376,4 @@ The 2 px bound keeps 29 to 54% of the plain median's gain. The measure can't say
 | torch, torchvision, SAM 2.1 (SAM venv, see [README.md](../README.md#install-sam)) | 2.15.0, 0.29.2, commit `2b90b9f`, all in `sam-requirements.txt` | `track.py`, `detail.py`, `propose.py` |
 | MatAnyone 2 (own venv, see [Matting](#matting)) | commit `0079197`, weights sha256 `5e9821e4…5914` | the mystery player's matte. S-Lab License 1.0, non-commercial use only. |
 
-`python.yml` runs on pull requests, on pushes to `main` and on manual dispatch. It runs `ruff check`, `ruff format --check`, `ty check` and `python3 -m unittest discover tests`, and sets `timeout-minutes: 5`. `ty check` runs against numpy and Pillow at the versions `sam-requirements.txt` pins. torch, torchvision, SAM and MatAnyone 2 are too big to install there, so `pyproject.toml` lets their imports go unresolved and they type as `Any`.
+`python.yml` runs on pull requests, on pushes to `main` and on manual dispatch. It runs `ruff check`, `ruff format --check`, `ty check` and `python3 -m unittest discover tests`, and sets `timeout-minutes: 5`. `ty check` runs against numpy, Pillow and huggingface_hub at the versions `sam-requirements.txt` pins. torch, torchvision, SAM and MatAnyone 2 are too big to install there, so `pyproject.toml` lets their imports go unresolved and they type as `Any`.
