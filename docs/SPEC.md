@@ -15,6 +15,7 @@ The measurements below name clips by a short slug and players by letter. Player 
 | `masks.npz` | `track.py`, SAM 2.1 large, under the SAM slot | `clip.mp4` and each object's prompts |
 | `matte.npz` | `matte.py`, MatAnyone 2, under the SAM slot | `source.mp4` and the mystery player's masks |
 | `detail.npz` | `detail.py`, SAM 2.1 large, under the SAM slot | `source.mp4`, the players' masks and his detail refines |
+| `shape.json` | `detail.py --choose`, only for `"shape": "auto"` | `masks.npz`, the mystery player's object index and the render's frames |
 | `qc.json` | `qc.py` | `masks.npz`, prompt frames, trim and any `matte.npz` or `detail.npz` |
 | `silhouette.mp4` | `silhouette.py` streaming to ffmpeg | `masks.npz`, `matte.npz` or `detail.npz`, the render spec and, for motion repairs, `clip.mp4` |
 
@@ -30,7 +31,7 @@ A clip with one mystery player draws his shape one of three ways, set by `"shape
 | `"detail"` | his own SAM pass on a zoomed crop, see [Detail](#detail) | he is small, as in a broadcast's wide angle |
 | `"sam"` | his mask in `masks.npz` | either struggles, or neither is installed |
 
-`"auto"`, the default, picks `"detail"` when his median box in `masks.npz` over the render's frames is under 24% of the clip's height and `"matte"` otherwise. Player A's five wide clips measure 18 to 20% and his close clip 40%. Player B's `hou-drive`, whose matte won blind judging, is 26%, and `cle-self-lob`, whose matte lost, is 23%. [Judgments](#judgments) keeps these verdicts as data and scores the threshold against them. A clip draws one of them, never two. A machine that can't run the chosen pass prints why and draws `"sam"`.
+`"auto"`, the default, picks `"detail"` when his median box in `masks.npz` over the render's frames is under 24% of the clip's height and `"matte"` otherwise. Player A's five wide clips measure 18 to 20% and his close clip 40%. Player B's `hou-drive`, whose matte won blind judging, is 26%, and `cle-self-lob`, whose matte lost, is 23%. [Judgments](#judgments) keeps these verdicts as data and scores the threshold against them. `shape.json` keeps the choice and his share of the height. Its recipe takes the `model_code` hash of the code `detail.py`'s `choose_main` reaches, so changing the threshold or how his height is measured chooses again, and tuning another rule does not. A clip draws one of them, never two. A machine that can't run the chosen pass prints why and draws `"sam"`.
 
 ### Approve
 
