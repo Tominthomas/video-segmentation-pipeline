@@ -9,7 +9,8 @@
   python3 clips.py preview [--manifest FILE] id        each prompt's mask, before a full track
   python3 clips.py window [--manifest FILE] id --frames 140-170:3 --objects 11
                                                                 objects tracked over a few frames, to check a refine
-  python3 clips.py propose [--manifest FILE] id --frame N   numbered player and ball boxes to prompt by
+  python3 clips.py propose [--manifest FILE] id --frames 0-180:20,195
+                                                                numbered player and ball boxes to prompt by
   python3 clips.py review [--manifest FILE] id         build, then a local review.html with overlay and QC
   python3 clips.py review --edit --manifest FILE id   mark, preview and save a mystery player correction
   python3 clips.py crops [--manifest FILE] id --frames 140-160:4,171 --box x0,y0,x1,y1
@@ -1082,10 +1083,10 @@ def preview_masks(clip: Clip, art: Artifacts, video: Path, out: Path) -> None:
         venv_step(clip, TRACK, video, spec, out, flags=("--preview",), slot=slot)
 
 
-def propose(clip: Clip, frame: int) -> None:
-    """Write a numbered sheet of the players and ball a detector finds on one frame, to the proposals/ folder."""
+def propose(clip: Clip, frames: list[int]) -> None:
+    """Write a numbered sheet of the players and ball a detector finds on each frame, to the proposals/ folder."""
     art, _, video = normalized(clip)
-    venv_step(clip, PROPOSE, video, {"frame": frame}, art.folder / "proposals")
+    venv_step(clip, PROPOSE, video, {"frames": frames}, art.folder / "proposals")
 
 
 def window(clip: Clip, frames: list[int], chosen: list[int]) -> None:
@@ -1348,7 +1349,7 @@ def command_line() -> argparse.ArgumentParser:
             one.set_defaults(manifest=None)
             one.add_argument("--edit", action="store_true", help="serve a local mask editor, needs --manifest")
         if name == "propose":
-            one.add_argument("--frame", type=int, required=True)
+            one.add_argument("--frames", "--frame", type=frame_list, required=True, help="frames to number")
     crops_cmd = sub.add_parser("crops")
     crops_cmd.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
     crops_cmd.add_argument("id")
@@ -1386,7 +1387,7 @@ def main() -> None:
     clips = load_manifest(args.manifest or SAMPLE_MANIFEST, original)
     one_clip = {
         "preview": preview,
-        "propose": lambda clip: propose(clip, args.frame),
+        "propose": lambda clip: propose(clip, args.frames),
         "review": review,
         "crops": lambda clip: crops(clip, args.frames, args.box, args.detail),
         "window": lambda clip: window(clip, args.frames, args.objects),
