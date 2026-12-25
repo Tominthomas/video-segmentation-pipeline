@@ -5,7 +5,8 @@
 
 DIR is the folder of real manifests, $BAGWORK_CONTENT by default. Every top-level *.json in it that is a list of clip
 entries gives its players' full and last names, its clip ids and each id's first word. The clips in DIR/approved give
-their ids too. The players and ids in fixtures/clips.json are public, so they never count. Commit messages are the
+their ids too. The players and ids in fixtures/clips.json are public, so they never count. A last name that
+docs/SPEC.md also uses as an ordinary lowercase word counts only as part of the full name. Commit messages are the
 ones on HEAD that origin/main lacks.
 """
 
@@ -32,6 +33,11 @@ def terms_of(entries: list[dict]) -> set[str]:
     return {t for t in terms if len(t.rstrip("-")) >= 3}
 
 
+def ordinary_words() -> set[str]:
+    """The spec's lowercase words, capitalized as a last name or the start of a sentence would be."""
+    return {word.capitalize() for word in re.findall(r"\b[a-z]+\b", (ROOT / "docs" / "SPEC.md").read_text())}
+
+
 def secret_terms(content: Path) -> set[str]:
     entries = []
     for path in content.glob("*.json"):
@@ -40,7 +46,7 @@ def secret_terms(content: Path) -> set[str]:
             entries += [e for e in raw if isinstance(e, dict)]
     entries += [{"id": mp4.stem} for mp4 in (content / "approved").glob("*.mp4")]
     public = json.loads((ROOT / "fixtures" / "clips.json").read_text())
-    return terms_of(entries) - terms_of(public)
+    return terms_of(entries) - terms_of(public) - ordinary_words()
 
 
 def pattern(terms: set[str]) -> re.Pattern:

@@ -171,7 +171,7 @@ A clip id, a manifest and a render all name the player, so keep real manifests o
 python3 leaks.py ~/path/to/manifests
 ```
 
-`leaks.py` reads every manifest in that folder and fails if a tracked file, or a commit message not yet on `origin/main`, names one of their players or clip ids. The players in `fixtures/clips.json` are public, so it skips them.
+`leaks.py` reads every manifest in that folder and fails if a tracked file, or a commit message not yet on `origin/main`, names one of their players or clip ids. The players in `fixtures/clips.json` are public, so it skips them. A last name that `docs/SPEC.md` also uses as an ordinary word counts only as part of the full name, so check for that name on its own by eye.
 
 ## Develop
 
