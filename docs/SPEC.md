@@ -143,7 +143,7 @@ So `track.py` hands over between frames. After each tracked frame of a build it 
 
 The saved progress holds the masks so far, the passes left to run, every prompted frame's output, and the tracked frames within 16 of where a remaining pass starts. SAM 2.1 reads no other past frame: it looks back 6 frames for mask memory and 15 for object pointers. A change to SAM's memory settings changes the distance, since `Turn.pause` takes it from the predictor. The file sits in a temporary folder that ends with the build, beside a hard link to the `clip.mp4` the build started on, because another command can replace the clip during the wait. If another build caches one of the group's objects meanwhile, the rest of the group starts over.
 
-A pause costs a reload of SAM and the frames. It also drops the image features [shared across prompt groups](#sharing-frames-across-prompt-groups), so a build with several groups encodes some frames again. A worker whose build was killed never pauses, because nothing would resume it. Detail and matte passes don't pause.
+A pause costs a reload of SAM and the frames. It also drops the image features held in memory [across prompt groups](#sharing-frames-across-prompt-groups). The next turn reads them [from disk](#frame-features-on-disk), or encodes them again when that cache is off or full. A worker whose build was killed never pauses, because nothing would resume it. Detail and matte passes don't pause.
 
 ### Window
 
