@@ -72,7 +72,6 @@ Each clip gets a folder under `media/clips/<id>/`, which git ignores:
 |---|---|
 | `source.mp4` | the fetched window, at up to 1080p |
 | `clip.mp4` | the window at 720p and 30 fps, with audio |
-| `thermal.mp4` | a blurred heat-map clue, silent |
 | `contact.png` | a contact sheet of frames |
 | `masks.npz` | SAM's masks, for a clip with a `track` entry |
 | `silhouette.mp4` | the silhouette render, for a clip with a `track` entry |
@@ -161,7 +160,7 @@ Bagwork serves a render only when all of these hold:
 
 ## Free disk space
 
-`python3 clips.py clean --manifest FILE <id> ...` deletes a finished clip's preview, proposal, window, crop and review sheets, its contact sheet and `thermal.mp4`. It keeps the footage, masks, model passes and `silhouette.mp4`, so a later `build` needs no download and no SAM run. It ignores files the pipeline did not make.
+`python3 clips.py clean --manifest FILE <id> ...` deletes a finished clip's preview, proposal, window, crop and review sheets, its contact sheet and the `thermal.mp4` that older builds made. It keeps the footage, masks, model passes and `silhouette.mp4`, so a later `build` needs no download and no SAM run. It ignores files the pipeline did not make.
 
 ## Keep players secret
 

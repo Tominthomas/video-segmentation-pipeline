@@ -120,31 +120,6 @@ LENGTH_TOLERANCE = 0.25
 SCENE_SCORE_CUT = 0.4
 TOOLS = ("ffmpeg", "ffprobe", "yt-dlp")
 
-# Each clue variant hides faces and jersey text with one whole-frame look.
-# The blur runs before recoloring so small digits smear instead of turning into crisp edges.
-FILTERS = {
-    "thermal": "format=gray,gblur=sigma=4,format=yuv420p,pseudocolor=p=inferno",
-}
-
-
-@dataclass(frozen=True)
-class Crop:
-    """A fixed-size window that slides linearly between (t, x, y) points, in 720p frame coordinates."""
-
-    width: int
-    height: int
-    path: tuple[tuple[float, int, int], ...]
-
-    def filter(self) -> str:
-        def along(axis: int) -> str:
-            points = [(t, pos[axis]) for t, *pos in self.path]
-            expr = str(points[-1][1])
-            for (t0, v0), (t1, v1) in reversed(list(pairwise(points))):
-                expr = f"if(lt(t\\,{t1})\\,{v0}+({v1}-{v0})*(t-{t0})/{t1 - t0}\\,{expr})"
-            return f"if(lt(t\\,{points[0][0]})\\,{points[0][1]}\\,{expr})"
-
-        return f"crop={self.width}:{self.height}:{along(0)}:{along(1)},scale=-2:{HEIGHT}"
-
 
 @dataclass(frozen=True)
 class Clip:
@@ -154,20 +129,11 @@ class Clip:
     url: str
     start: float | None = None
     end: float | None = None
-    hide: tuple[tuple[int, int, int, int], ...] = ()
-    crop: Crop | None = None
     track: dict | None = None
 
 
 # An id names the clip's folder and its approved file, so it must be one plain path component.
 CLIP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-
-
-def parse_crop(raw: dict) -> Crop:
-    path = tuple(sorted((float(t), int(x), int(y)) for t, x, y in raw["path"]))
-    if not path:
-        raise TypeError("crop.path needs at least one [t, x, y] point")
-    return Crop(width=int(raw["size"][0]), height=int(raw["size"][1]), path=path)
 
 
 def load_manifest(path: Path, original: bytes | None = None) -> list[Clip]:
@@ -182,8 +148,6 @@ def load_manifest(path: Path, original: bytes | None = None) -> list[Clip]:
         try:
             fields: dict[str, Any] = {
                 **entry,
-                "hide": tuple(tuple(box) for box in entry.get("hide", [])),
-                "crop": parse_crop(entry["crop"]) if "crop" in entry else None,
                 # Sorted keys, so a render recipe built from the spec doesn't change with the manifest's key order.
                 "track": json.loads(json.dumps(entry["track"], sort_keys=True)) if "track" in entry else None,
             }
@@ -312,9 +276,9 @@ def short_window(clip: Clip, source: Path) -> str | None:
     return f"asked for {wanted:.2f}s of video, {clip.start}s to {clip.end}s, and got {got:.2f}s"
 
 
-def encode(src: Path, out: Path, vf: str, audio: bool) -> None:
-    audio_args = ["-c:a", "aac", "-b:a", "128k"] if audio else ["-an"]
-    run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vf", vf, *ENCODE, *audio_args, "-f", "mp4", str(out)])
+def encode(src: Path, out: Path, vf: str) -> None:
+    audio = ["-c:a", "aac", "-b:a", "128k"]
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vf", vf, *ENCODE, *audio, "-f", "mp4", str(out)])
 
 
 def venv_step(
@@ -902,7 +866,9 @@ def contact_sheet(variants: dict[Path, float], out: Path) -> None:
         inputs += ["-i", str(path)]
         chains.append(f"[{i}:v]fps={6 / seconds:.4f},scale=240:-2,tile=6x1[r{i}]")
     stack = "".join(f"[r{i}]" for i in range(len(variants)))
-    graph = ";".join(chains) + f";{stack}vstack=inputs={len(variants)}"
+    # vstack needs two inputs, and a clip without a track has only clip.mp4.
+    combine = f"vstack=inputs={len(variants)}" if len(variants) > 1 else "null"
+    graph = ";".join(chains) + f";{stack}{combine}"
     run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", graph, "-frames:v", "1", "-f", "image2", str(out)])
 
 
@@ -979,7 +945,7 @@ def normalized(clip: Clip) -> tuple[Artifacts, Path, Path]:
     video = art.make(
         "clip.mp4",
         ["clip", SCALE, ENCODE, art.ledger["source.mp4"]],
-        lambda out: encode(source, out, SCALE, audio=True),
+        lambda out: encode(source, out, SCALE),
     )
     return art, source, video
 
@@ -993,17 +959,6 @@ def build(clips: list[Clip]) -> bool:
         expected = window_seconds(clip, source)
         outputs = {"clip.mp4": video}
         trimmed = {}
-        # Score bugs and on-screen text name the teams, so clue variants black them out first.
-        # Crop zooms the clue onto the shooter, which also drops court logos; the reveal clip stays full frame.
-        boxes = "".join(f",drawbox=x={x}:y={y}:w={w}:h={h}:color=black:t=fill" for x, y, w, h in clip.hide)
-        zoom = f",{clip.crop.filter()}" if clip.crop else ""
-        for name, vf in FILTERS.items():
-            chain = f"{SCALE}{boxes}{zoom},{vf}"
-            outputs[f"{name}.mp4"] = art.make(
-                f"{name}.mp4",
-                [chain, ENCODE, art.ledger["source.mp4"]],
-                lambda out, chain=chain: encode(source, out, chain, audio=False),
-            )
         if clip.track:
             spec = clip.track
             render = render_spec(clip, spec, expected)
@@ -1033,7 +988,7 @@ def build(clips: list[Clip]) -> bool:
         lengths = {name: trimmed.get(name, expected) for name in outputs}
         art.make(
             "contact.png",
-            [list(FILTERS), [art.ledger[n] for n in outputs]],
+            [art.ledger[n] for n in outputs],
             lambda out: contact_sheet({outputs[n]: lengths[n] for n in outputs}, out),
         )
         problems = verify(outputs, lengths)
@@ -1087,7 +1042,7 @@ SCRATCH = (
     "review",
     "review.html",
     "window.png",
-    *(f"{name}.mp4" for name in FILTERS),
+    "thermal.mp4",  # Older builds made one.
 )
 
 
