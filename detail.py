@@ -188,7 +188,7 @@ def deepest(mask: np.ndarray) -> tuple[float, float] | None:
     ys, xs = np.nonzero(mask)
     if not len(ys):
         return None
-    # No disk wider than the mask's box fits inside it, and erosion costs the radius squared.
+    # No disk wider than the mask's box fits inside it.
     low, high = 0, (min(np.ptp(ys), np.ptp(xs)) + 1) // 2
     while low < high:
         mid = (low + high + 1) // 2

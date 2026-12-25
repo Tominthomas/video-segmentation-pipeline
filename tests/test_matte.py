@@ -1,5 +1,6 @@
 import sys
 import unittest
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -36,17 +37,24 @@ def matte_of(alpha: np.ndarray) -> Matte:
 
 
 class Morphology(unittest.TestCase):
-    def test_dilate_grows_a_pixel_into_a_disk_of_the_radius(self):
-        point = np.zeros((11, 11), bool)
-        point[5, 5] = True
-        ys, xs = np.ogrid[:11, :11]
-        self.assertTrue(np.array_equal(dilate(point, 3), (ys - 5) ** 2 + (xs - 5) ** 2 <= 9))
+    def test_dilate_and_erode_match_the_disk_written_out_pixel_by_pixel(self):
+        def disk_max(image: np.ndarray, radius: int) -> np.ndarray:
+            ys, xs = np.indices(image.shape)
+            near = ((ys - y) ** 2 + (xs - x) ** 2 <= radius**2 for y, x in np.ndindex(image.shape))
+            return np.asarray([image[disk].max() for disk in near]).reshape(image.shape)
 
-    def test_dilate_takes_the_max_of_a_soft_image(self):
-        image = np.zeros((9, 9), np.float32)
-        image[4, 4] = 0.5
-        self.assertEqual(dilate(image, 2)[4, 6], 0.5)
-        self.assertEqual(dilate(image, 2)[4, 7], 0)
+        rng = np.random.default_rng(0)
+        shape = (15, 26)
+        masks = {f"{share:.0%} full": rng.random(shape) < share for share in (0, 0.01, 0.1, 0.9, 0.99, 1)}
+        for y, x in ((0, 9), (14, 9), (6, 0), (6, 25), (6, 9)):
+            masks[f"pixel at {y}, {x}"] = np.zeros(shape, bool)
+            masks[f"pixel at {y}, {x}"][y, x] = True
+        for (name, mask), radius in product(masks.items(), (0, 1, 3, 12, 40)):
+            with self.subTest(mask=name, radius=radius):
+                soft = mask * rng.random(shape, np.float32)
+                np.testing.assert_array_equal(dilate(mask, radius), disk_max(mask, radius), strict=True)
+                np.testing.assert_array_equal(dilate(soft, radius), disk_max(soft, radius), strict=True)
+                np.testing.assert_array_equal(erode(mask, radius), ~disk_max(~mask, radius), strict=True)
 
     def test_erode_shrinks_a_mask_but_keeps_it_where_the_frame_edge_cuts_it(self):
         mask = body(x0=0)

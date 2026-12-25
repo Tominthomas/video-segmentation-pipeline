@@ -309,6 +309,8 @@ On 2026-12-14 the M4 rebuilt the public replay (198 frames, 11 objects, full fra
 
 Two clips with cached detail passes timed just the render and encode, one run per version on each clip. A 189-frame full view fell from 86.7 s to 19.0 s and a 184-frame crop following the ball handler from 28.2 s to 11.5 s. Both pairs produced identical MP4 bytes.
 
+`dilate` grows a mask by a disk whose radius is a share of the player's height. It builds the disk from horizontal runs, so its cost rises with the radius and not with the disk's area. On 2026-12-24 the M4 ran each whole step on two clips with cached detail passes, three alternating pairs per step. For a player 485 pixels tall, median wall time fell from 17.5 s to 2.9 s for `qc.py` and from 19.8 s to 4.3 s for the render and encode. For one 175 pixels tall it fell from 2.7 s to 1.8 s and from 9.1 s to 7.7 s. Output bytes were identical.
+
 ### Motion repair
 
 `track.motion_repairs` lists individual clip frames to fill at render time. Each must be in the render, with the mystery player visible in both adjacent clip frames. A duplicate or adjacent repair would reuse a suspect neighbor, so the build refuses it. The list defaults to empty.
