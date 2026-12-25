@@ -159,6 +159,10 @@ Bagwork serves a render only when all of these hold:
 
 `python3 clips.py approve --manifest FILE <id> ...` checks each clip's `silhouette.mp4` against the contract. It copies the passing ones to `$BAGWORK_CONTENT/approved/<id>.mp4`, prints why each failing one was refused, and exits 1 if any failed. `render_problem` in `clips.py` is the check.
 
+## Free disk space
+
+`python3 clips.py clean --manifest FILE <id> ...` deletes a finished clip's preview, proposal, window, crop and review sheets, its contact sheet and `thermal.mp4`. It keeps the footage, masks, model passes and `silhouette.mp4`, so a later `build` needs no download and no SAM run. It ignores files the pipeline did not make.
+
 ## Keep players secret
 
 A clip id, a manifest and a render all name the player, so keep real manifests outside the repo. Before you push, run:
