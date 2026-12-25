@@ -18,6 +18,7 @@ if find_spec("sam2"):
     from sam2.sam2_video_predictor import SAM2VideoPredictor
     from sam2.utils.misc import load_video_frames
 
+    import feature_cache
     import track
     from corrections import ADDED, LOST
 
@@ -66,6 +67,90 @@ class FrameFeatures(unittest.TestCase):
             cache.remember(state)
         self.assertEqual(predictor.encoded, [0, 1, 2, 3, 2])
         self.assertIs(cache.frames[0][1]["vision_pos_enc"], cache.frames[1][1]["vision_pos_enc"])
+
+
+@unittest.skipUnless(find_spec("sam2"), "the pinned SAM predictor is installed in the local SAM venv")
+class SavedFeatures(unittest.TestCase):
+    """The pinned predictor's own feature lookup on CPU, with a stand-in for the image encoder."""
+
+    def setUp(self):
+        class Predictor(SAM2VideoPredictor):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.num_feature_levels = 2
+                self.encoded = []
+
+            def forward_image(self, img_batch):
+                frame = int(img_batch.max())
+                self.encoded.append(frame)
+                half = torch.full((1, 2, 4, 4), frame + 0.5, dtype=torch.bfloat16)
+                full = torch.full((1, 2, 2, 2), frame + 0.1)
+                return {
+                    "backbone_fpn": [half, full],
+                    "vision_pos_enc": [torch.ones(1, 2, 4, 4), torch.ones(1, 2, 2, 2)],
+                }
+
+        self.predictor = Predictor()
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.clip = self.tmp / "clip.mp4"
+        self.clip.write_bytes(b"clip")
+        paths = [self.tmp / f"{n:05d}.jpg" for n in range(4)]
+        for n, path in enumerate(paths):
+            path.write_bytes(b"%d" % n)
+        self.images = mock.MagicMock(paths=paths)
+        self.images.__getitem__.side_effect = lambda n: torch.full((3, 4, 4), n)
+
+        def open_cache(key: str) -> feature_cache.FeatureCache:
+            return feature_cache.FeatureCache(key, self.tmp / "cache", 10**9, 0)
+
+        self.enterContext(mock.patch.multiple(track, FeatureCache=mock.Mock(side_effect=open_cache), CAP=10**9))
+        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def run_over(self, frames: tuple[int, ...], budget: int = 0) -> tuple[list[int], list[torch.Tensor]]:
+        """The frames a fresh run encodes after SAM's warmup on frame zero, and the maps it got for each lookup."""
+        state = {"device": torch.device("cpu"), "images": self.images, "cached_features": {}}
+        self.predictor.__dict__.pop("_get_image_feature", None)
+        self.predictor._get_image_feature(state, 0, 1)
+        self.predictor.encoded.clear()
+        maps = []
+        with track.saved_features(self.predictor, state, self.clip):
+            shared = track.FrameFeatures(state, budget) if budget else None
+            for frame in frames:
+                maps += self.predictor._get_image_feature(state, frame, 1)[2]
+                if shared:
+                    shared.remember(state)
+        return list(self.predictor.encoded), maps
+
+    def test_a_later_run_reads_every_frame_an_earlier_one_encoded(self):
+        encoded, first = self.run_over((1, 2, 2, 3, 0))
+        self.assertEqual(encoded, [1, 2, 3, 0])
+        encoded, second = self.run_over((1, 2, 2, 3, 0))
+        self.assertEqual(encoded, [])
+        for a, b in zip(first, second, strict=True):
+            self.assertEqual(a.dtype, b.dtype)
+            self.assertTrue(torch.equal(a, b))
+
+    def test_frames_shared_across_groups_come_from_disk_once(self):
+        self.run_over((1, 2, 3))
+        with mock.patch.object(feature_cache, "unpack", side_effect=feature_cache.unpack) as unpack:
+            encoded, _ = self.run_over((1, 2, 3, 1, 2, 3), budget=10**6)
+        self.assertEqual((encoded, unpack.call_count), ([], 3))
+
+    def test_a_pause_exit_still_saves_the_frames_it_encoded(self):
+        with self.assertRaises(SystemExit):
+            state = {"device": torch.device("cpu"), "images": self.images, "cached_features": {}}
+            self.predictor.__dict__.pop("_get_image_feature", None)
+            self.predictor._get_image_feature(state, 0, 1)
+            with track.saved_features(self.predictor, state, self.clip):
+                self.predictor._get_image_feature(state, 1, 1)
+                sys.exit(75)
+        self.assertEqual(self.run_over((1, 2))[0], [2])
+
+    def test_turned_off_or_unusable_it_leaves_sam_alone(self):
+        for name, value in (("CAP", 0), ("FeatureCache", mock.Mock(side_effect=OSError("read-only")))):
+            with mock.patch.object(track, name, value):
+                self.assertEqual(self.run_over((1, 2, 1))[0], [1, 2, 1])
+        self.assertFalse((self.tmp / "cache").exists())
 
 
 @unittest.skipUnless(find_spec("sam2"), "the pinned SAM loader is installed in the local SAM venv")

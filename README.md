@@ -58,6 +58,8 @@ The pipeline runs on a Mac with Apple Silicon, where SAM uses the Apple GPU. On 
 
 SAM 2.1 large peaked at 7.8 to 10.0 GB on four test clips. When there's room, the Apple GPU tracker also keeps up to 2 GiB of [frame features](docs/SPEC.md#sharing-frames-across-prompt-groups) to reuse across prompt groups. `clips.py` runs one SAM job at a time and waits until 30% of memory is free. When both groups have work, [short previews and longer jobs take turns](docs/SPEC.md#the-sam-slot). Set `BAGWORK_MIN_FREE` to change that percentage.
 
+`track.py` also saves each frame's features in `~/.cache/bagwork/sam-features`, about 6 MB a frame, so tracking an object again after a prompt fix [skips the image encoder](docs/SPEC.md#frame-features-on-disk). The folder holds at most 4 GB, and a track stops adding to it when less than 4 GB of disk would stay free. Set `BAGWORK_FEATURE_CACHE_GB` to change the cap, or to 0 to turn the cache off. You can delete the folder whenever no track is running.
+
 ## Build the sample clips
 
 `fixtures/clips.json` holds two public sample clips. Build both:
@@ -132,6 +134,7 @@ Click **Preview clip** and play the silhouette to check the motion. The preview 
 |---|---|
 | `clips.py` | the command line, the artifact cache, the SAM slot and the render contract |
 | `track.py` | tracks every object through the clip with SAM 2.1 and writes `masks.npz` |
+| `feature_cache.py` | keeps SAM's frame features on disk between runs of `track.py` |
 | `sam.py` | loads SAM 2.1 for `track.py` and `detail.py` |
 | `matte.py` | mattes the player to guess with MatAnyone 2 on a crop of the full-resolution source |
 | `detail.py` | runs SAM 2.1 again on a zoomed crop that follows the player to guess |
