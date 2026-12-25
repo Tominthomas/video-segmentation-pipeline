@@ -10,11 +10,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import clips  # noqa: E402
 from clips import SAM_PINS, TRACK_VERSION, sam_missing  # noqa: E402
+from detail import choose_main  # noqa: E402
 
 # New pins can change the masks track.py writes, and old masks stay cached under the same TRACK_VERSION, so changing
 # the pins means bumping TRACK_VERSION and adding a row here.
@@ -84,6 +87,57 @@ class SamPins(unittest.TestCase):
                 json.dumps({"url": "file:///src/torch", "dir_info": {"editable": True}})
             )
             self.assertIn("has torch @ file:///src/torch", str(sam_missing(editable)))
+
+
+class ShortFetch(unittest.TestCase):
+    """The download and ffprobe are faked. A file's content is its video's length, and its audio is always whole."""
+
+    def setUp(self):
+        media = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, media)
+        self.folder = media / "clips" / "c"
+        self.clip = clips.Clip(id="c", player="p", title="t", url="u", start=6.0, end=12.6)
+        fakes = {"MEDIA": media, "run": self.download, "probe": self.probe, "encode": self.encode}
+        for name, fake in fakes.items():
+            patch = mock.patch.object(clips, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def download(self, cmd: list[str]) -> str:
+        Path(cmd[cmd.index("-o") + 1]).write_text(self.arrives)
+        return ""
+
+    def probe(self, path: Path) -> dict:
+        streams = [{"codec_type": "audio", "duration": "6.6"}, {"codec_type": "video", "duration": path.read_text()}]
+        return {"streams": streams, "format": {"duration": "6.6"}}
+
+    def encode(self, src: Path, out: Path, *_args, **_options) -> None:
+        shutil.copy(src, out)
+
+    def fetch(self, arrives: str, clip: clips.Clip | None = None) -> str:
+        """Fetch and encode the clip, and return the length of the video in its clip.mp4."""
+        self.arrives = arrives
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, _, video = clips.normalized(clip or self.clip)
+        return video.read_text()
+
+    def test_a_short_window_is_refused_and_the_next_run_recovers(self):
+        with self.assertRaisesRegex(SystemExit, r"asked for 6\.60s of video, 6\.0s to 12\.6s, and got 0\.47s"):
+            self.fetch("0.467")
+        self.assertFalse((self.folder / "source.mp4").exists())
+        self.assertEqual(self.fetch("6.53"), "6.53")
+
+    def test_a_short_cached_source_is_fetched_again_with_everything_made_from_it(self):
+        with mock.patch.object(clips, "short_window", return_value=None):
+            self.assertEqual(self.fetch("0.467"), "0.467")
+        masks = self.folder / "objects" / "a.npz"
+        masks.parent.mkdir()
+        masks.touch()
+        self.assertEqual(self.fetch("6.6"), "6.6")
+        self.assertFalse(masks.exists())
+
+    def test_a_whole_video_has_no_expected_length(self):
+        self.assertEqual(self.fetch("0.467", clips.Clip(id="c", player="p", title="t", url="u")), "0.467")
 
 
 class ShapeRecipes(unittest.TestCase):
@@ -200,6 +254,135 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class AutoShape(unittest.TestCase):
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        self.code = tmp / "code"
+        self.code.mkdir()
+        for script in ROOT.glob("*.py"):
+            shutil.copy(script, self.code)
+        self.folder = tmp / "clip"
+        self.folder.mkdir()
+        self.clip = clips.Clip(id="c", player="p", title="t", url="u")
+        self.runs = 0
+        self.track("masks one", tall=20)
+        for name, value in (("DETAIL", self.code / "detail.py"), ("venv_step", self.choose)):
+            patch = mock.patch.object(clips, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def track(self, recipe: str, tall: int) -> None:
+        """Write masks of a player this many pixels tall and one 50 tall, in a clip of 100, as a masks build would."""
+        masks = np.zeros((4, 2, 100, 12), bool)
+        masks[:, 0, :tall] = True
+        masks[:, 1, :50] = True
+        bits = np.packbits(masks, axis=-1)
+        np.savez(self.folder / "masks.npz", bits=bits, shape=masks.shape, kinds=["player", "player"])
+        art = clips.Artifacts(self.folder)
+        art.ledger["masks.npz"] = recipe
+        art.ledger_path.write_text(json.dumps(art.ledger))
+
+    def choose(self, _clip, _script, masks: Path, spec: dict, out: Path, flags: tuple[str, ...]) -> None:
+        self.assertEqual(flags, ("--choose",))
+        self.runs += 1
+        choose_main(masks, spec, out)
+
+    def shape(self, **render) -> str:
+        """The shape a new build picks, from what the last one left on disk."""
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            shape = clips.shape_of(self.clip, clips.Artifacts(self.folder), {"mystery": [0], **render})
+        self.assertEqual("  shape: " in printed.getvalue(), render.get("shape", "auto") == "auto")
+        return shape
+
+    def edit(self, old: str, new: str) -> None:
+        path = self.code / "detail.py"
+        text = path.read_text()
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new))
+
+    def test_it_is_chosen_once_until_the_masks_player_trim_or_chooser_change(self):
+        self.assertEqual([self.shape(), self.shape()], ["detail", "detail"])
+        self.edit("SURE = 0.65", "SURE = 0.7")
+        self.shape(ball_edge=2)
+        self.assertEqual(self.runs, 1)
+        self.track("masks two", tall=40)
+        self.assertEqual([self.shape(), self.shape()], ["matte", "matte"])
+        self.assertEqual(self.runs, 2)
+        self.shape(mystery=[1])
+        self.assertEqual(self.runs, 3)
+        self.shape(mystery=[1], frames=[1, 3])
+        self.assertEqual(self.runs, 4)
+        self.edit("DETAIL_BELOW = 0.24", "DETAIL_BELOW = 0.25")
+        self.shape(mystery=[1], frames=[1, 3])
+        self.assertEqual(self.runs, 5)
+
+    def test_an_explicit_shape_chooses_nothing(self):
+        self.assertEqual(self.shape(shape="matte"), "matte")
+        self.assertEqual(self.runs, 0)
+        self.assertFalse((self.folder / "shape.json").exists())
+
+    def test_a_missing_unreadable_or_unrecorded_choice_is_made_again(self):
+        self.shape()
+        path = self.folder / "shape.json"
+        made = path.read_bytes()
+        path.unlink()
+        self.assertEqual((self.shape(), self.runs), ("detail", 2))
+        for torn in (b"", made[:9], b"\xff"):
+            path.write_bytes(torn)
+            runs = self.runs
+            self.assertEqual((self.shape(), self.shape(), self.runs), ("detail", "detail", runs + 1))
+            self.assertEqual(path.read_bytes(), made)
+        self.track("masks two", tall=40)
+        ledger = json.loads((self.folder / "build.json").read_text())
+        del ledger["shape.json"]
+        (self.folder / "build.json").write_text(json.dumps(ledger))
+        self.assertEqual(self.shape(), "matte")
+
+    def test_a_build_killed_while_choosing_leaves_no_choice_behind(self):
+        def killed(*args, **_):
+            args[4].write_text('{"shape": "mat')
+            raise KeyboardInterrupt
+
+        with mock.patch.object(clips, "venv_step", killed), self.assertRaises(KeyboardInterrupt):
+            self.shape()
+        self.assertFalse((self.folder / "shape.json").exists())
+        self.assertEqual((self.shape(), self.runs), ("detail", 1))
+
+    def test_a_build_killed_before_recording_a_new_choice_does_not_pass_it_off_as_the_old_one(self):
+        self.assertEqual(self.shape(), "detail")
+        swap = Path.replace
+
+        def killed(tmp: Path, target: Path) -> None:
+            swap(tmp, target)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(Path, "replace", killed), self.assertRaises(KeyboardInterrupt):
+            self.shape(mystery=[1])
+        self.assertEqual(json.loads((self.folder / "shape.json").read_text())["shape"], "matte")
+        self.assertEqual(self.shape(), "detail")
+
+
+class MatteWeights(unittest.TestCase):
+    def test_changed_weights_are_hashed_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = Path(tmp) / "weights.pth"
+            weights.write_bytes(b"pinned")
+            head = subprocess.CompletedProcess([], 0, stdout=clips.MATANYONE_COMMIT)
+            pinned = hashlib.sha256(b"pinned").hexdigest()
+            with (
+                mock.patch.object(clips, "MATTE_PYTHON", Path(sys.executable)),
+                mock.patch.object(clips, "MATTE_WEIGHTS", weights),
+                mock.patch.object(clips, "MATTE_WEIGHTS_SHA256", pinned),
+                mock.patch.object(clips.subprocess, "run", return_value=head) as git,
+                mock.patch.object(clips.hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
+            ):
+                self.assertEqual([clips.matte_missing(), clips.matte_missing()], [None, None])
+                self.assertEqual((digest.call_count, git.call_count), (1, 2))
+                weights.write_bytes(b"swapped")
+                self.assertIn("does not match", str(clips.matte_missing()))
+
+
 class Manifest(unittest.TestCase):
     def load(self, entries: object) -> str:
         """The error load_manifest exits with on entries, written as JSON or as raw text."""
@@ -221,6 +404,27 @@ class Manifest(unittest.TestCase):
 
     def test_a_track_with_no_objects_is_refused(self):
         self.assertIn("at least one object", self.load([self.entry(track={"frame": 0, "objects": []})]))
+
+
+class Clean(unittest.TestCase):
+    def test_it_frees_the_named_clips_sheets_and_keeps_what_costs_a_download_or_the_gpu(self):
+        kept = ["build.json", "clip.mp4", "detail.npz", "masks.npz", "objects/a.npz", "silhouette.mp4", "source.mp4"]
+        scratch = ["contact.png", "preview/00001.png", "proposals/00001.png", "thermal.mp4", "window.png"]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(clips, "MEDIA", Path(tmp)):
+            for name in ("done", "other"):
+                for file in kept + scratch:
+                    path = Path(tmp) / "clips" / name / file
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"x" * 1000)
+            with contextlib.redirect_stdout(io.StringIO()):
+                clips.clean([clips.Clip(id="done", player="p", title="t", url="u")])
+
+            def files(name: str) -> list[str]:
+                folder = Path(tmp) / "clips" / name
+                return sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
+
+            self.assertEqual(files("done"), kept)
+            self.assertEqual(files("other"), sorted(kept + scratch))
 
 
 class Approve(unittest.TestCase):

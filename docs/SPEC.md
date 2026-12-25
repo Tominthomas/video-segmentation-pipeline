@@ -15,10 +15,13 @@ The measurements below name clips by a short slug and players by letter. Player 
 | `masks.npz` | `track.py`, SAM 2.1 large, under the SAM slot | `clip.mp4` and each object's prompts |
 | `matte.npz` | `matte.py`, MatAnyone 2, under the SAM slot | `source.mp4` and the mystery player's masks |
 | `detail.npz` | `detail.py`, SAM 2.1 large, under the SAM slot | `source.mp4`, the players' masks and his detail refines |
+| `shape.json` | `detail.py --choose`, only for `"shape": "auto"` | `masks.npz`, the mystery player's object index and the render's frames |
 | `qc.json` | `qc.py` | `masks.npz`, prompt frames, trim and any `matte.npz` or `detail.npz` |
 | `silhouette.mp4` | `silhouette.py` streaming to ffmpeg | `masks.npz`, `matte.npz` or `detail.npz`, the render spec and, for motion repairs, `clip.mp4` |
 
 `matte.npz` and `detail.npz` hold only the model's output and the crop it ran on. Every rule that turns them into his layer, picks the frames that fall back to `masks.npz`, or flags them in QC runs at render time, so tuning one re-renders in seconds and never re-runs the model. Their recipes take `model_code` in `clips.py`, a hash of the code the step's entry point reaches in the checkout's own modules, with docstrings and comments left out, in place of the scripts' text. A change the step reaches re-runs the model with no version to bump. A rule beside it in the same file that the step never reaches does not. The hash errs toward a re-run: a reached module's other top-level statements count, a plain or star import of a module beside it counts all of that module, and a reached class counts its header and dunder methods. `qc.json` and `silhouette.mp4` take the text of `matte.py` and `detail.py`, which hold those rules. The hash is of `ast.unparse` output, so a Python upgrade that changes how that writes code re-runs every model once.
+
+When a clip has `start` and `end`, `source.mp4` must hold that much video, less at most `LENGTH_TOLERANCE`, 0.25 s. `yt-dlp` and ffmpeg can exit 0 with a short file when the connection drops, so `fetch` measures the file before it becomes `source.mp4`, and stops the build with the length it asked for and the length that arrived. A window that runs past the end of the video stops the same way. The check reads the video stream, because the audio can arrive whole when the video does not. A cached `source.mp4` gets the same check on every run. The other recipes hold its recipe, not its content, so a short one also clears `build.json` and `objects/` before the new fetch. On 2026-12-24, 445 cached windows were at most 0.12 s short.
 
 A clip with one mystery player draws his shape one of three ways, set by `"shape"` in its track spec.
 
@@ -28,7 +31,7 @@ A clip with one mystery player draws his shape one of three ways, set by `"shape
 | `"detail"` | his own SAM pass on a zoomed crop, see [Detail](#detail) | he is small, as in a broadcast's wide angle |
 | `"sam"` | his mask in `masks.npz` | either struggles, or neither is installed |
 
-`"auto"`, the default, picks `"detail"` when his median box in `masks.npz` over the render's frames is under 24% of the clip's height and `"matte"` otherwise. Player A's five wide clips measure 18 to 20% and his close clip 40%. Player B's `hou-drive`, whose matte won blind judging, is 26%, and `cle-self-lob`, whose matte lost, is 23%. [Judgments](#judgments) keeps these verdicts as data and scores the threshold against them. A clip draws one of them, never two. A machine that can't run the chosen pass prints why and draws `"sam"`.
+`"auto"`, the default, picks `"detail"` when his median box in `masks.npz` over the render's frames is under 24% of the clip's height and `"matte"` otherwise. Player A's five wide clips measure 18 to 20% and his close clip 40%. Player B's `hou-drive`, whose matte won blind judging, is 26%, and `cle-self-lob`, whose matte lost, is 23%. [Judgments](#judgments) keeps these verdicts as data and scores the threshold against them. `shape.json` keeps the choice and his share of the height. Its recipe takes the `model_code` hash of the code `detail.py`'s `choose_main` reaches, so changing the threshold or how his height is measured chooses again, and tuning another rule does not. A clip draws one of them, never two. A machine that can't run the chosen pass prints why and draws `"sam"`.
 
 ### Approve
 

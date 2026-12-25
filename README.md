@@ -85,7 +85,7 @@ To see the masks, an overlay and the QC flags in a browser, run `python3 clips.p
 
 1. Find the moment. `python3 clips.py scout <url>` saves one frame per second and prints the path of a `sheet.html` labelled by second. Skip this step for a clip that is already cut.
 2. Add an entry. `python3 clips.py add --manifest FILE <url> --player NAME` scouts the post and appends a stub. `add` has no default manifest, so an entry never lands in `fixtures/clips.json` by accident. Set `start` and `end`, or leave both out for the whole video.
-3. Pick the prompts. `python3 clips.py propose --manifest FILE <id> --frame N` draws numbered boxes around the players and the ball. Add a `track` entry, as [docs/MANIFEST.md](docs/MANIFEST.md#track) describes, and mark the player to guess with `"mystery": true`.
+3. Pick the prompts. `python3 clips.py propose --manifest FILE <id> --frames 0-180:20` draws numbered boxes around the players and the ball on each listed frame. List every frame you want in one run, because loading the detector takes most of a short one. Add a `track` entry, as [docs/MANIFEST.md](docs/MANIFEST.md#track) describes, and mark the player to guess with `"mystery": true`.
 4. Check the prompts. `python3 clips.py preview --manifest FILE <id>` shows each prompt's mask on its frame before a full track.
 5. Build. `python3 clips.py build --manifest FILE <id>`.
 
@@ -158,6 +158,10 @@ Bagwork serves a render only when all of these hold:
 `silhouette.mp4` from `clips.py build` meets the stream, chapter and tag rules as it is. A long clip can still go over the byte limit, and `build` reports that as a failure.
 
 `python3 clips.py approve --manifest FILE <id> ...` checks each clip's `silhouette.mp4` against the contract. It copies the passing ones to `$BAGWORK_CONTENT/approved/<id>.mp4`, prints why each failing one was refused, and exits 1 if any failed. `render_problem` in `clips.py` is the check.
+
+## Free disk space
+
+`python3 clips.py clean --manifest FILE <id> ...` deletes a finished clip's preview, proposal, window, crop and review sheets, its contact sheet and `thermal.mp4`. It keeps the footage, masks, model passes and `silhouette.mp4`, so a later `build` needs no download and no SAM run. It ignores files the pipeline did not make.
 
 ## Keep players secret
 

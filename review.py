@@ -62,21 +62,27 @@ def frames_of(path: Path):
     decoder.wait()
 
 
-def overlay(image: np.ndarray, frame: int, kinds: list[str], masks: np.ndarray, ball, font) -> Image.Image:
+def overlay(image: np.ndarray, frame: int, masks: np.ndarray, ball, font) -> Image.Image:
     """The dimmed source frame with each object's raw mask tinted and numbered, and the tracked ball as a ring.
 
     The ring's color says where that frame's ball came from, per SOURCE_COLORS, or HIDDEN_COLOR where the
     silhouette leaves it off.
     """
+    height, width = image.shape[:2]
+    if masks.shape[1:] != (height, width):
+        sys.exit(f"the masks are {masks.shape[2]}x{masks.shape[1]} but the video is {width}x{height}")
     canvas = image.astype(np.float32) * 0.5
-    for i in range(len(kinds)):
-        canvas[masks[i]] = canvas[masks[i]] * 0.3 + np.asarray(TINTS[i % len(TINTS)]) * 0.7
+    # Each mask is searched once, as indices into the flattened frame, and both its tint and its label use them.
+    # Tinting through the boolean masks would search the whole frame again for every read and write.
+    flat = canvas.reshape(-1, 3)
+    pixels = [np.flatnonzero(mask) for mask in masks]
+    for i, inside in enumerate(pixels):
+        flat[inside] = flat[inside] * 0.3 + np.asarray(TINTS[i % len(TINTS)]) * 0.7
     picture = Image.fromarray(canvas.astype(np.uint8))
     pen = ImageDraw.Draw(picture)
-    for i in range(len(kinds)):
-        ys, xs = np.nonzero(masks[i])
-        if len(xs):
-            at = (int(xs.mean()), int(ys.min()) - 14)
+    for i, inside in enumerate(pixels):
+        if len(inside):
+            at = (int((inside % width).mean()), int(inside[0]) // width - 14)
             tint = TINTS[i % len(TINTS)]
             pen.text(at, str(i), font=font, fill=tint, stroke_width=3, stroke_fill="black", anchor="mm")
     if ball is not None:
@@ -291,7 +297,7 @@ def main() -> None:
         clip,
         first,
         end,
-        lambda image, frame: overlay(image, frame, kinds, masks[frame], ball, font),
+        lambda image, frame: overlay(image, frame, masks[frame], ball, font),
         stills,
         out / "overlay.mp4",
     )
