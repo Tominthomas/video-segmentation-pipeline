@@ -6,6 +6,7 @@
   python3 clips.py build [--manifest FILE] [id ...]    fetch, track, render the silhouette, verify
   python3 clips.py approve [--manifest FILE] id ...    check each silhouette.mp4 against Bagwork's render contract,
                                                        then copy it to $BAGWORK_CONTENT/approved/<id>.mp4
+  python3 clips.py clean [--manifest FILE] id ...      delete a finished clip's sheets and previews to free disk
   python3 clips.py preview [--manifest FILE] id        each prompt's mask, before a full track
   python3 clips.py window [--manifest FILE] id --frames 140-170:3 --objects 11
                                                                 objects tracked over a few frames, to check a refine
@@ -41,6 +42,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import cache
 from itertools import pairwise, zip_longest
 from pathlib import Path
 from typing import IO, Any
@@ -115,6 +117,8 @@ MIN_FREE = int(os.environ.get("BAGWORK_MIN_FREE", "30"))
 # The best rendition fetch downloads. add reports its size, so a source is judged by what the build will use. A direct
 # link to a video file reports no height, so it falls through to the file itself.
 FETCH_FORMAT = "bv*[height<=1080]+ba/b[height<=1080]/b"
+# How far, in seconds, a video's length may be from the length asked for.
+LENGTH_TOLERANCE = 0.25
 SCENE_SCORE_CUT = 0.4
 TOOLS = ("ffmpeg", "ffprobe", "yt-dlp")
 
@@ -240,19 +244,32 @@ class Artifacts:
         self.ledger_path = folder / "build.json"
         self.ledger = json.loads(self.ledger_path.read_text()) if self.ledger_path.exists() else {}
 
+    def current(self, name: str, recipe: list) -> bool:
+        return (self.folder / name).exists() and self.ledger.get(name) == recipe_key(recipe)
+
     def make(self, name: str, recipe: list, build) -> Path:
         target = self.folder / name
-        recipe_hash = recipe_key(recipe)
-        if target.exists() and self.ledger.get(name) == recipe_hash:
+        if self.current(name, recipe):
             return target
         tmp = target.with_name(f".tmp-{target.name}")
         tmp.unlink(missing_ok=True)
         build(tmp)
+        # Forget the old recipe first, or a build killed between the swap and its record would pass the new file off as
+        # the old recipe's.
+        if self.ledger.pop(name, None):
+            self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
         tmp.replace(target)
-        self.ledger[name] = recipe_hash
+        self.ledger[name] = recipe_key(recipe)
         self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
         print(f"  built {name}")
         return target
+
+    def clear(self) -> None:
+        """Forget every artifact, and delete the object masks, which are current for as long as they exist."""
+        if (objects := self.folder / "objects").exists():
+            shutil.rmtree(objects)
+        self.ledger = {}
+        self.ledger_path.unlink(missing_ok=True)
 
 
 def fetch(clip: Clip, out: Path) -> None:
@@ -275,6 +292,26 @@ def fetch(clip: Clip, out: Path) -> None:
             clip.url,
         ]
     )
+    if problem := short_window(clip, out):
+        sys.exit(
+            f"{clip.id}: {problem}. Either the download was cut off, so run it again, or the window runs past the end "
+            "of the video"
+        )
+
+
+def short_window(clip: Clip, source: Path) -> str | None:
+    """What a fetched window asked for and what arrived, if its video is short, or None. yt-dlp and ffmpeg exit 0 when
+    the connection drops partway. The audio can still be whole, so only the video stream's length counts."""
+    if clip.start is None or clip.end is None:
+        return None
+    info = probe(source)
+    lengths = [
+        s.get("duration", info["format"].get("duration", 0)) for s in info["streams"] if s["codec_type"] == "video"
+    ]
+    wanted, got = clip.end - clip.start, float(lengths[0]) if lengths else 0.0
+    if lengths and wanted - got <= LENGTH_TOLERANCE:
+        return None
+    return f"asked for {wanted:.2f}s of video, {clip.start}s to {clip.end}s, and got {got:.2f}s"
 
 
 def encode(src: Path, out: Path, vf: str, audio: bool) -> None:
@@ -677,6 +714,13 @@ def model_code(script: Path, entry: str) -> str:
     return hashlib.sha256(json.dumps(sorted(reached.items())).encode()).hexdigest()
 
 
+@cache
+def file_sha256(path: Path, size: int, mtime_ns: int) -> str:  # noqa: ARG001 the stat is only the cache's key
+    """The file's sha256, read once per process while its size and mtime stay the same."""
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def matte_missing() -> str | None:
     """Why this machine can't matte, or None when MatAnyone 2 is installed at its pinned commit and weights."""
     if not MATTE_PYTHON.exists():
@@ -688,9 +732,9 @@ def matte_missing() -> str | None:
         return f"{MATANYONE} is not at commit {MATANYONE_COMMIT[:7]}"
     if not MATTE_WEIGHTS.exists():
         return f"no weights at {MATTE_WEIGHTS}"
-    with MATTE_WEIGHTS.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != MATTE_WEIGHTS_SHA256:
-            return f"{MATTE_WEIGHTS} does not match sha256 {MATTE_WEIGHTS_SHA256[:8]}"
+    stat = MATTE_WEIGHTS.stat()
+    if file_sha256(MATTE_WEIGHTS, stat.st_size, stat.st_mtime_ns) != MATTE_WEIGHTS_SHA256:
+        return f"{MATTE_WEIGHTS} does not match sha256 {MATTE_WEIGHTS_SHA256[:8]}"
     return None
 
 
@@ -718,6 +762,24 @@ def detail_step(clip: Clip, art: Artifacts, source: Path, spec: dict, out: Path)
         f.write(f"{time.strftime('%X')} finished the detail pass in {time.monotonic() - started:.1f}s\n")
 
 
+def auto_shape(clip: Clip, art: Artifacts, spec: dict) -> dict:
+    """The clip's shape.json, {"shape", "share"}: the pass "auto" picks and the size it went by."""
+
+    def made() -> Path:
+        return art.make(
+            "shape.json",
+            [model_code(DETAIL, "choose_main"), art.ledger["masks.npz"], spec],
+            lambda out: venv_step(clip, DETAIL, art.folder / "masks.npz", spec, out, flags=("--choose",)),
+        )
+
+    try:
+        return json.loads(made().read_text())
+    except ValueError:
+        # It takes seconds to make, so an unreadable one is made again instead of failing every build until deleted.
+        (art.folder / "shape.json").unlink()
+        return json.loads(made().read_text())
+
+
 def shape_of(clip: Clip, art: Artifacts, render: dict) -> str:
     """How the mystery player is drawn: the track spec's "shape", "auto" resolved by his size, or "sam" without one
     mystery player."""
@@ -728,11 +790,7 @@ def shape_of(clip: Clip, art: Artifacts, render: dict) -> str:
         return "sam"
     if shape != "auto":
         return shape
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "shape.json"
-        spec = {"mystery": render["mystery"][0], "frames": render.get("frames")}
-        venv_step(clip, DETAIL, art.folder / "masks.npz", spec, out, flags=("--choose",))
-        chosen = json.loads(out.read_text())
+    chosen = auto_shape(clip, art, {"mystery": render["mystery"][0], "frames": render.get("frames")})
     print(f"  shape: {chosen['shape']}, by his median height, {chosen['share']:.0%} of the clip's")
     return chosen["shape"]
 
@@ -923,7 +981,7 @@ def verify(outputs: dict[str, Path], lengths: dict[str, float]) -> list[str]:
         tags = info["format"].get("tags", {})
         if len(video) != 1 or video[0]["height"] != HEIGHT:
             problems.append(f"{name}: expected one {HEIGHT}p video stream")
-        if abs(duration - lengths[name]) > 0.25:
+        if abs(duration - lengths[name]) > LENGTH_TOLERANCE:
             problems.append(f"{name}: duration {duration:.2f}s, expected {lengths[name]:.2f}s")
         if name != "clip.mp4" and audio:
             problems.append(f"{name}: clue variants must have no audio")
@@ -939,7 +997,12 @@ def normalized(clip: Clip) -> tuple[Artifacts, Path, Path]:
     folder = MEDIA / "clips" / clip.id
     folder.mkdir(parents=True, exist_ok=True)
     art = Artifacts(folder)
-    source = art.make("source.mp4", [clip.url, clip.start, clip.end], lambda out: fetch(clip, out))
+    window = [clip.url, clip.start, clip.end]
+    if art.current("source.mp4", window) and (problem := short_window(clip, folder / "source.mp4")):
+        # Every other recipe holds source.mp4's recipe, not its content, so a new fetch alone would leave them current.
+        print(f"  fetching again, the cached source.mp4 is short: {problem}")
+        art.clear()
+    source = art.make("source.mp4", window, lambda out: fetch(clip, out))
     video = art.make(
         "clip.mp4",
         ["clip", SCALE, ENCODE, art.ledger["source.mp4"]],
@@ -1038,6 +1101,36 @@ def approve(clips: list[Clip], approved: Path) -> bool:
         tmp.replace(dest)
         print(f"{clip.id}: ok, {dest.stat().st_size} bytes, copied to {dest}")
     return ok
+
+
+# What clean deletes: the sheets, previews and clue variants no later step reads. A rebuild or the command that made
+# one makes it again from what stays, with no download and no tracking.
+SCRATCH = (
+    "contact.png",
+    "crops.png",
+    "detail.png",
+    "preview",
+    "proposals",
+    "review",
+    "review.html",
+    "window.png",
+    *(f"{name}.mp4" for name in FILTERS),
+)
+
+
+def clean(clips: list[Clip]) -> bool:
+    """Delete each clip's SCRATCH. Its footage, masks, model passes and silhouette.mp4 stay."""
+    for clip in clips:
+        freed = 0
+        for path in (MEDIA / "clips" / clip.id / name for name in SCRATCH):
+            if path.is_dir():
+                freed += sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+                shutil.rmtree(path)
+            elif path.exists():
+                freed += path.stat().st_size
+                path.unlink()
+        print(f"{clip.id}: freed {freed / 1e6:.1f} MB")
+    return True
 
 
 def remember_player(art: Artifacts, objects: list[dict], mystery: list[int]) -> None:
@@ -1365,6 +1458,9 @@ def command_line() -> argparse.ArgumentParser:
     build_cmd = sub.add_parser("build")
     build_cmd.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
     build_cmd.add_argument("ids", nargs="*")
+    clean_cmd = sub.add_parser("clean")
+    clean_cmd.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
+    clean_cmd.add_argument("ids", nargs="+")
     approve_cmd = sub.add_parser("approve")
     approve_cmd.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
     approve_cmd.add_argument("ids", nargs="+")
@@ -1437,9 +1533,12 @@ def main() -> None:
         if unknown:
             sys.exit(f"unknown clip ids: {', '.join(sorted(unknown))}")
         clips = [c for c in clips if c.id in args.ids]
-    if args.command == "approve":
-        sys.exit(0 if approve(clips, Path(content) / "approved") else 1)
-    sys.exit(0 if build(clips) else 1)
+    many_clips = {
+        "approve": lambda clips: approve(clips, Path(content) / "approved"),
+        "build": build,
+        "clean": clean,
+    }
+    sys.exit(0 if many_clips[args.command](clips) else 1)
 
 
 if __name__ == "__main__":

@@ -15,10 +15,13 @@ The measurements below name clips by a short slug and players by letter. Player 
 | `masks.npz` | `track.py`, SAM 2.1 large, under the SAM slot | `clip.mp4` and each object's prompts |
 | `matte.npz` | `matte.py`, MatAnyone 2, under the SAM slot | `source.mp4` and the mystery player's masks |
 | `detail.npz` | `detail.py`, SAM 2.1 large, under the SAM slot | `source.mp4`, the players' masks and his detail refines |
+| `shape.json` | `detail.py --choose`, only for `"shape": "auto"` | `masks.npz`, the mystery player's object index and the render's frames |
 | `qc.json` | `qc.py` | `masks.npz`, prompt frames, trim and any `matte.npz` or `detail.npz` |
 | `silhouette.mp4` | `silhouette.py` streaming to ffmpeg | `masks.npz`, `matte.npz` or `detail.npz`, the render spec and, for motion repairs, `clip.mp4` |
 
 `matte.npz` and `detail.npz` hold only the model's output and the crop it ran on. Every rule that turns them into his layer, picks the frames that fall back to `masks.npz`, or flags them in QC runs at render time, so tuning one re-renders in seconds and never re-runs the model. Their recipes take `model_code` in `clips.py`, a hash of the code the step's entry point reaches in the checkout's own modules, with docstrings and comments left out, in place of the scripts' text. A change the step reaches re-runs the model with no version to bump. A rule beside it in the same file that the step never reaches does not. The hash errs toward a re-run: a reached module's other top-level statements count, a plain or star import of a module beside it counts all of that module, and a reached class counts its header and dunder methods. `qc.json` and `silhouette.mp4` take the text of `matte.py` and `detail.py`, which hold those rules. The hash is of `ast.unparse` output, so a Python upgrade that changes how that writes code re-runs every model once.
+
+When a clip has `start` and `end`, `source.mp4` must hold that much video, less at most `LENGTH_TOLERANCE`, 0.25 s. `yt-dlp` and ffmpeg can exit 0 with a short file when the connection drops, so `fetch` measures the file before it becomes `source.mp4`, and stops the build with the length it asked for and the length that arrived. A window that runs past the end of the video stops the same way. The check reads the video stream, because the audio can arrive whole when the video does not. A cached `source.mp4` gets the same check on every run. The other recipes hold its recipe, not its content, so a short one also clears `build.json` and `objects/` before the new fetch. On 2026-12-24, 445 cached windows were at most 0.12 s short.
 
 A clip with one mystery player draws his shape one of three ways, set by `"shape"` in its track spec.
 
@@ -28,7 +31,7 @@ A clip with one mystery player draws his shape one of three ways, set by `"shape
 | `"detail"` | his own SAM pass on a zoomed crop, see [Detail](#detail) | he is small, as in a broadcast's wide angle |
 | `"sam"` | his mask in `masks.npz` | either struggles, or neither is installed |
 
-`"auto"`, the default, picks `"detail"` when his median box in `masks.npz` over the render's frames is under 24% of the clip's height and `"matte"` otherwise. Player A's five wide clips measure 18 to 20% and his close clip 40%. Player B's `hou-drive`, whose matte won blind judging, is 26%, and `cle-self-lob`, whose matte lost, is 23%. [Judgments](#judgments) keeps these verdicts as data and scores the threshold against them. A clip draws one of them, never two. A machine that can't run the chosen pass prints why and draws `"sam"`.
+`"auto"`, the default, picks `"detail"` when his median box in `masks.npz` over the render's frames is under 24% of the clip's height and `"matte"` otherwise. Player A's five wide clips measure 18 to 20% and his close clip 40%. Player B's `hou-drive`, whose matte won blind judging, is 26%, and `cle-self-lob`, whose matte lost, is 23%. [Judgments](#judgments) keeps these verdicts as data and scores the threshold against them. `shape.json` keeps the choice and his share of the height. Its recipe takes the `model_code` hash of the code `detail.py`'s `choose_main` reaches, so changing the threshold or how his height is measured chooses again, and tuning another rule does not. A clip draws one of them, never two. A machine that can't run the chosen pass prints why and draws `"sam"`.
 
 ### Approve
 
@@ -50,15 +53,47 @@ Tracking and the detail pass use SAM 2.1 large. A comparison on 2026-11-15 built
 
 His shape differs little between small and large: their masks agree at a median IoU of 0.90 to 0.99 per clip. The ball is where large earns its time. No model drew the frame after a camera flash right, and on the clips drawn by the matte the matte's seed frames changed the final more than the model did. SAM 3.1 ran through a port of its tracker to the Apple GPU. Prompting its objects as one group drew players 35 to 58% too small, so each object ran alone, which is most of its time.
 
+**Weights.** `load_predictor` in `sam.py` pins the Hugging Face commit the weights come from. A finished download of that commit loads with no request, so a slow or dead network can't hold up a run that has the SAM slot, and a new upstream file can't change the masks under the same `TRACK_VERSION`. Without a finished copy, the first run downloads that commit. A change of `MODEL_COMMIT` that changes the weights needs a bump of `TRACK_VERSION`.
+
 ### Sharing frames across prompt groups
 
 Objects with different first prompt frames run in separate groups so each group can start tracking forward and backward from its own prompt. SAM resets the objects between groups. Its image encoder sees the same pixels in each group, but the pinned predictor normally keeps features for just the last frame.
 
-On the Apple GPU, when at least two groups need tracking, `track.py` keeps frame features across those resets. It shares one set of position encodings for the fixed grid and keeps views of the already decoded CPU images. The cache lives for one track. Each group still writes its object masks as soon as it finishes. Single-group runs, including a single-object refine, use SAM's usual cache.
+On the Apple GPU, when at least two groups need tracking, `track.py` keeps frame features across those resets. It shares one set of position encodings for the fixed grid and keeps no images, which the predictor doesn't read on a hit. The cache lives for one track. Each group still writes its object masks as soon as it finishes. Single-group runs, including a single-object refine, use SAM's usual cache. Both look for a frame [on disk](#frame-features-on-disk) before encoding it.
 
 After loading SAM, the worker estimates free memory from `memory_pressure`. It reserves the larger of 10 GiB and `BAGWORK_MIN_FREE` percent of physical memory, then uses at most 2 GiB of the remainder for feature maps. If there is no room it uses the usual cache. When the maps fill the budget, later frames run through the encoder as before.
 
 On 2026-12-14 the M4 tracked four objects in a 16-frame excerpt of the public replay with SAM 2.1 large. The test placed their earliest prompts on frames 1, 2, 8 and 11. One object had two prompts. In one run per version, encoder calls including warmup fell from 67 to 16 and worker wall time including startup fell from 65.44 s to 26.89 s. All 64 masks matched bit for bit. Both runs shared one slot hold, so the wait for the slot is excluded. This short test has unusually high reuse. It doesn't measure a whole first build.
+
+### Frame features on disk
+
+A prompt fix tracks its object over the whole clip again, on frames SAM has already encoded. `track.py` keeps each frame's feature maps in `~/.cache/bagwork/sam-features`, shared by every worktree, and full tracks, windows and previews read them back. Every run still encodes frame zero as SAM starts. The detail pass doesn't, because its crops change with the player's mask. Only the job that holds the SAM slot runs `track.py` with a model, so the cache has no lock.
+
+**Key.** A clip's folder is named by a hash of `clip.mp4`, the first number in each layer of the loaded weights, the code that `session` in `track.py` reaches, `sam-requirements.txt`, the device and the operating system version. A frame's file is named by a hash of its JPEG. A change to any of them misses.
+
+**File.** Zstd level 1 over byte-shuffled maps, which is lossless and takes 6.14 MB a frame against 10.49 raw. One background thread compresses and writes, with at most two frames waiting. A file is written beside its final name and then renamed. Zstd's checksum turns a damaged file into a miss.
+
+**Space.** `BAGWORK_FEATURE_CACHE_GB` sets the cap, 4 by default, and 0 turns the cache off. Whole clips go, least recently used first, to stay under the cap and to keep 4 GB of disk free. The clip in use is never evicted. When it doesn't fit by itself, the frames already saved stay and the rest are encoded each time. A failed write also ends saving for that run and never fails the track. Space comes back only when a track, window or preview runs, so a disk that fills up between runs needs the folder deleted by hand.
+
+On 2026-12-24 the M4 ran `track.py` over 41 distinct frames of the public replay, with one object and two prompts, before and after this cache. Three alternating pairs, whole process, with the model load included:
+
+| Run | Before | Features on disk |
+|---|---|---|
+| Track the object again | 45.8 to 47.1 s | 14.2 to 14.3 s |
+| Window of 20 frames | 24.8 to 25.4 s | 8.5 to 8.7 s |
+| Preview of two prompts | 4.2 to 4.3 s | 2.7 to 3.0 s |
+
+Every mask file, window sheet and preview was byte-identical. Peak memory stayed at 4.0 GB. Saving the features of 40 frames took 244 MB and added about 1% to a first track, over four alternating pairs.
+
+First tracks gain nothing. A replay of 731 past runs with uncompressed features saved 2.6% of all recorded SAM time with a 4 GB cache and 5.4% with 8 GB.
+
+### Tracking memory
+
+SAM's loader decodes the whole clip before tracking and holds each frame as float32, 12 MiB at 1024 by 1024. `track.py` and `detail.py` give the predictor a list that decodes a frame when SAM asks for it. A preview or window then decodes only the frames it uses.
+
+SAM also keeps every tracked frame's object memory, but reads back at most 15 frames. `track.py` drops the rest as it goes. It keeps the frames beside the first prompt, which the backward pass starts from. Tracked masks stay at one bit a pixel from the GPU to `masks.npz`.
+
+On 2026-12-24 the M4 tracked three objects in two prompt groups through all 198 frames of the public replay, one run per version. Peak memory footprint fell from 9.36 to 5.77 GB. Wall time was 364 and 368 s, and every mask file was byte-identical. Assembling `masks.npz` for 11 cached objects, with nothing to track, fell from 2.83 to 0.70 GB.
 
 ### Tracking speed
 
@@ -306,6 +341,8 @@ On 2026-12-14 the M4 rebuilt the public replay (198 frames, 11 objects, full fra
 
 Two clips with cached detail passes timed just the render and encode, one run per version on each clip. A 189-frame full view fell from 86.7 s to 19.0 s and a 184-frame crop following the ball handler from 28.2 s to 11.5 s. Both pairs produced identical MP4 bytes.
 
+`dilate` grows a mask by a disk whose radius is a share of the player's height. It builds the disk from horizontal runs, so its cost rises with the radius and not with the disk's area. On 2026-12-24 the M4 ran each whole step on two clips with cached detail passes, three alternating pairs per step. For a player 485 pixels tall, median wall time fell from 17.5 s to 2.9 s for `qc.py` and from 19.8 s to 4.3 s for the render and encode. For one 175 pixels tall it fell from 2.7 s to 1.8 s and from 9.1 s to 7.7 s. Output bytes were identical.
+
 ### Motion repair
 
 `track.motion_repairs` lists individual clip frames to fill at render time. Each must be in the render, with the mystery player visible in both adjacent clip frames. A duplicate or adjacent repair would reuse a suspect neighbor, so the build refuses it. The list defaults to empty.
@@ -373,4 +410,4 @@ The 2 px bound keeps 29 to 54% of the plain median's gain. The measure can't say
 | torch, torchvision, SAM 2.1 (SAM venv, see [README.md](../README.md#install-sam)) | 2.15.0, 0.29.2, commit `2b90b9f`, all in `sam-requirements.txt` | `track.py`, `detail.py`, `propose.py` |
 | MatAnyone 2 (own venv, see [Matting](#matting)) | commit `0079197`, weights sha256 `5e9821e4…5914` | the mystery player's matte. S-Lab License 1.0, non-commercial use only. |
 
-`python.yml` runs on pull requests, on pushes to `main` and on manual dispatch. It runs `ruff check`, `ruff format --check`, `ty check` and `python3 -m unittest discover tests`, and sets `timeout-minutes: 5`. `ty check` runs against numpy and Pillow at the versions `sam-requirements.txt` pins. torch, torchvision, SAM and MatAnyone 2 are too big to install there, so `pyproject.toml` lets their imports go unresolved and they type as `Any`.
+`python.yml` runs on pull requests, on pushes to `main` and on manual dispatch. It runs `ruff check`, `ruff format --check`, `ty check` and `python3 -m unittest discover tests`, and sets `timeout-minutes: 5`. `ty check` runs against numpy, Pillow and huggingface_hub at the versions `sam-requirements.txt` pins. torch, torchvision, SAM and MatAnyone 2 are too big to install there, so `pyproject.toml` lets their imports go unresolved and they type as `Any`.

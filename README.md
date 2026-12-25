@@ -52,11 +52,13 @@ The pipeline runs on a Mac with Apple Silicon, where SAM uses the Apple GPU. On 
 	SAM2_BUILD_CUDA=0 $S/venv/bin/pip install --no-deps -r sam-requirements.txt
 	```
 
-	`--no-deps` holds every package to its pin. Before each step that uses the venv, `clips.py` checks the venv against `sam-requirements.txt` and stops at the first package that differs. The SAM 2.1 large weights download from Hugging Face on the first track.
+	`--no-deps` holds every package to its pin. Before each step that uses the venv, `clips.py` checks the venv against `sam-requirements.txt` and stops at the first package that differs. The SAM 2.1 large weights download from Hugging Face on the first run that loads SAM. Later runs use that copy and send no request.
 
 3. Optionally, install matting. [docs/SPEC.md](docs/SPEC.md#matting) has the steps. MatAnyone 2 allows non-commercial use only. Without it, a clip that would use the matte draws SAM's shape, and the build says why.
 
 SAM 2.1 large peaked at 7.8 to 10.0 GB on four test clips. When there's room, the Apple GPU tracker also keeps up to 2 GiB of [frame features](docs/SPEC.md#sharing-frames-across-prompt-groups) to reuse across prompt groups. `clips.py` runs one SAM job at a time and waits until 30% of memory is free. When both groups have work, [short previews and longer jobs take turns](docs/SPEC.md#the-sam-slot), and a build [pauses to let a short preview in](docs/SPEC.md#pausing-a-build). Set `BAGWORK_MIN_FREE` to change that percentage.
+
+`track.py` also saves each frame's features in `~/.cache/bagwork/sam-features`, about 6 MB a frame, so tracking an object again after a prompt fix [skips the image encoder](docs/SPEC.md#frame-features-on-disk). The folder holds at most 4 GB, and a track stops adding to it when less than 4 GB of disk would stay free. Set `BAGWORK_FEATURE_CACHE_GB` to change the cap, or to 0 to turn the cache off. You can delete the folder whenever no track is running.
 
 ## Build the sample clips
 
@@ -132,6 +134,8 @@ Click **Preview clip** and play the silhouette to check the motion. The preview 
 |---|---|
 | `clips.py` | the command line, the artifact cache, the SAM slot and the render contract |
 | `track.py` | tracks every object through the clip with SAM 2.1 and writes `masks.npz` |
+| `feature_cache.py` | keeps SAM's frame features on disk between runs of `track.py` |
+| `sam.py` | loads SAM 2.1 for `track.py` and `detail.py` |
 | `matte.py` | mattes the player to guess with MatAnyone 2 on a crop of the full-resolution source |
 | `detail.py` | runs SAM 2.1 again on a zoomed crop that follows the player to guess |
 | `silhouette.py` | plans the crop and draws each frame from the masks |
@@ -159,6 +163,10 @@ Bagwork serves a render only when all of these hold:
 
 `python3 clips.py approve --manifest FILE <id> ...` checks each clip's `silhouette.mp4` against the contract. It copies the passing ones to `$BAGWORK_CONTENT/approved/<id>.mp4`, prints why each failing one was refused, and exits 1 if any failed. `render_problem` in `clips.py` is the check.
 
+## Free disk space
+
+`python3 clips.py clean --manifest FILE <id> ...` deletes a finished clip's preview, proposal, window, crop and review sheets, its contact sheet and `thermal.mp4`. It keeps the footage, masks, model passes and `silhouette.mp4`, so a later `build` needs no download and no SAM run. It ignores files the pipeline did not make.
+
 ## Keep players secret
 
 A clip id, a manifest and a render all name the player, so keep real manifests outside the repo. Before you push, run:
@@ -167,7 +175,7 @@ A clip id, a manifest and a render all name the player, so keep real manifests o
 python3 leaks.py ~/path/to/manifests
 ```
 
-`leaks.py` reads every manifest in that folder and fails if a tracked file, or a commit message not yet on `origin/main`, names one of their players or clip ids. The players in `fixtures/clips.json` are public, so it skips them.
+`leaks.py` reads every manifest in that folder and fails if a tracked file, or a commit message not yet on `origin/main`, names one of their players or clip ids. The players in `fixtures/clips.json` are public, so it skips them. A last name that `docs/SPEC.md` also uses as an ordinary word counts only as part of the full name, so check for that name on its own by eye.
 
 ## Develop
 
