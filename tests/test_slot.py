@@ -165,6 +165,29 @@ class Priority(SlotCase):
                 self.assertEqual(json.loads(clips.SAM_HOLDER.read_text())["quick"], quick)
 
 
+class Tracking(SlotCase):
+    def test_a_paused_build_resumes_on_the_footage_it_started_on(self):
+        art, video, seen = clips.Artifacts(self.state), self.state / "clip.mp4", []
+        video.write_text("first cut")
+
+        def worker(_clip, _script, src, *_args, **_kwargs) -> bool:
+            seen.append((src.read_text(), json.loads(clips.SAM_HOLDER.read_text())["command"]))
+            replacement = self.state / "new.mp4"
+            replacement.write_text("second cut")
+            replacement.replace(video)
+            return len(seen) == 2
+
+        with (
+            mock.patch.object(clips, "venv_step", side_effect=worker),
+            mock.patch.multiple(clips, sam_python=mock.DEFAULT, comparison=mock.DEFAULT, probe=mock.DEFAULT) as fakes,
+        ):
+            fakes["comparison"].return_value = None
+            fakes["probe"].return_value = {"streams": [{"codec_type": "video", "nb_frames": "9"}]}
+            clips.track_masks(CLIP, art, video, [{"cache": str(self.state / "missing.npz")}], self.state / "masks.npz")
+        self.assertEqual(seen, [("first cut", "build")] * 2)
+        self.assertEqual(art.ledger["track"]["objects"], 1)
+
+
 class Slot(SlotCase):
     def setUp(self):
         super().setUp()
@@ -174,11 +197,11 @@ class Slot(SlotCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def waiter(self, name: str, *, quick: bool = False) -> threading.Thread:
+    def waiter(self, name: str, *, quick: bool = False, resumed: bool = False) -> threading.Thread:
         """Start a thread that waits for the slot, notes its name once it holds it, and return once it is in line."""
 
         def wait():
-            with sam_slot(CLIP, name, quick=quick):
+            with sam_slot(CLIP, name, quick=quick, resumed=resumed):
                 self.order.append(name)
 
         queued = len(self.tickets())
@@ -214,6 +237,16 @@ class Slot(SlotCase):
         batch.join(10)
         self.assertEqual(self.order, ["build", "window"])
 
+    def test_a_paused_build_lets_a_quick_check_in_and_resumes_before_an_older_build(self):
+        with sam_slot(CLIP, "build"):
+            self.assertFalse(clips.quick_waiting())
+            threads = [self.waiter("other build"), self.waiter("preview", quick=True)]
+            self.assertTrue(clips.quick_waiting())
+            threads.append(self.waiter("resumed build", resumed=True))
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(self.order, ["preview", "resumed build", "other build"])
+
     def test_a_legacy_waiter_keeps_the_queue_in_arrival_order(self):
         self.queue.mkdir()
         legacy = self.queue / "00000000000000000001-123"
@@ -221,6 +254,7 @@ class Slot(SlotCase):
             clips.fcntl.flock(file, clips.fcntl.LOCK_EX)
             with take_ticket(self.queue) as build, take_ticket(self.queue, quick=True) as preview:
                 self.assertEqual([tickets_ahead(t) for t in (build, preview)], [1, 2])
+                self.assertFalse(clips.quick_waiting())
         with take_ticket(self.queue) as build, take_ticket(self.queue, quick=True) as preview:
             self.assertEqual([tickets_ahead(t) for t in (build, preview)], [1, 0])
         self.assertEqual(self.tickets(), [])

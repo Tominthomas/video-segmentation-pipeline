@@ -109,6 +109,8 @@ SAM_LOCK = Path.home() / ".local" / "state" / "bagwork" / "sam.lock"
 SAM_HOLDER = SAM_LOCK.with_name("sam-holder.json")
 SAM_QUEUE = SAM_LOCK.with_name("sam-queue")
 QUICK_LIMIT = 32
+# track.py's exit code when it saved its progress to let a short check have the slot (docs/SPEC.md#the-sam-slot).
+PAUSED = 75
 WAIT_REPORT = 30
 MIN_FREE = int(os.environ.get("BAGWORK_MIN_FREE", "30"))
 
@@ -327,17 +329,19 @@ def venv_step(
     flags: tuple[str, ...] = (),
     slot: int | None = None,
     python: Path | None = None,
-) -> None:
+) -> bool:
     """Run a pipeline script in a venv, the SAM venv by default, exiting on failure. A held SAM slot's fd passes to
-    the script."""
+    the script. False means track.py paused and needs another run to finish."""
     python = python or sam_python(clip)
     with tempfile.TemporaryDirectory() as tmp, Path(log or os.devnull).open("a") as log_file:
         spec_path = Path(tmp) / "spec.json"
         spec_path.write_text(json.dumps(spec))
         cmd = [str(python), str(script), *flags, str(src), str(spec_path), str(out)]
         stderr = log_file if log else None
-        if subprocess.run(cmd, stderr=stderr, pass_fds=() if slot is None else (slot,), check=False).returncode != 0:
-            sys.exit(f"{clip.id}: {script.name} failed" + (f", see {log}" if log else ""))
+        code = subprocess.run(cmd, stderr=stderr, pass_fds=() if slot is None else (slot,), check=False).returncode
+    if code not in (0, PAUSED):
+        sys.exit(f"{clip.id}: {script.name} failed" + (f", see {log}" if log else ""))
+    return code == 0
 
 
 def free_memory() -> int:
@@ -417,11 +421,12 @@ def queue_lock(queue: Path):
 
 
 @contextmanager
-def take_ticket(queue: Path, *, quick: bool = False):
+def take_ticket(queue: Path, *, quick: bool = False, resumed: bool = False):
+    """Join the line. A resumed job already had its turn cut short, so it goes ahead of its group."""
     with queue_lock(queue):
         last = max((int(path.name.split("-")[0]) for path in queue.glob("[0-9]*")), default=0)
         lane = "quick" if quick else "batch"
-        ticket = Ticket(queue / f"{last + 1:020d}-{os.getpid()}-{lane}")
+        ticket = Ticket(queue / f"{0 if resumed else last + 1:020d}-{os.getpid()}-{lane}")
         tmp = queue / f".tmp-{ticket.path.name}"
         f = tmp.open("w")
         try:
@@ -436,6 +441,15 @@ def take_ticket(queue: Path, *, quick: bool = False):
             yield ticket
         finally:
             ticket.path.unlink(missing_ok=True)
+
+
+def quick_waiting() -> bool:
+    """Whether a short check would get the SAM slot next if a build gave it up. A ticket without a group puts the line
+    in arrival order, where it might not."""
+    waiting = [path.name for path in SAM_QUEUE.glob("[0-9]*") if Ticket(path).waiting()]
+    return any(name.endswith("-quick") for name in waiting) and all(
+        name.endswith(("-quick", "-batch")) for name in waiting
+    )
 
 
 def tickets_ahead(ticket: Ticket) -> int:
@@ -457,11 +471,11 @@ def tickets_ahead(ticket: Ticket) -> int:
 
 
 @contextmanager
-def sam_slot(clip: Clip, command: str, log: Path | None = None, *, quick: bool = False):
+def sam_slot(clip: Clip, command: str, log: Path | None = None, *, quick: bool = False, resumed: bool = False):
     """Pass the yielded fd to the worker so it keeps the slot if we die."""
     SAM_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with SAM_LOCK.open("w") as lock:
-        with take_ticket(SAM_QUEUE, quick=quick) as ticket:
+        with take_ticket(SAM_QUEUE, quick=quick, resumed=resumed) as ticket:
             reported = float("-inf")
             while True:
                 ahead = tickets_ahead(ticket)
@@ -569,12 +583,25 @@ def track_masks(clip: Clip, art: Artifacts, video: Path, objects: list[dict], ou
         return
     log.write_text(f"{time.strftime('%X')} queued, waiting for the SAM slot\n")
     print(f"  tracking {missing} of {len(objects)} objects, progress in {log}", flush=True)
-    with sam_slot(clip, "build", log) as slot:
-        with log.open("a") as f:
-            f.write(f"{time.strftime('%X')} slot acquired, loading SAM for {missing} of {len(objects)} objects\n")
-        started = time.monotonic()
-        venv_step(clip, TRACK, video, spec, out, log, slot=slot)
-    seconds = round(time.monotonic() - started, 1)
+    seconds, turns, finished = 0.0, 0, False
+    with tempfile.TemporaryDirectory(dir=art.folder) as tmp:
+        spec["paused"] = str(Path(tmp) / "paused.pt")
+        # Another command can replace clip.mp4 while this one waits. Every turn must track the footage it started on.
+        pinned = Path(tmp) / video.name
+        pinned.hardlink_to(video)
+        while not finished:
+            with sam_slot(clip, "build", log, resumed=turns > 0) as slot:
+                with log.open("a") as f:
+                    f.write(
+                        f"{time.strftime('%X')} slot acquired, loading SAM for {missing} of {len(objects)} objects\n"
+                    )
+                started = time.monotonic()
+                finished = venv_step(clip, TRACK, pinned, spec, out, log, slot=slot)
+                seconds += time.monotonic() - started
+            turns += 1
+            if not finished:
+                print("  paused tracking for a short check, next in line to resume", flush=True)
+    seconds = round(seconds, 1)
     with log.open("a") as f:
         f.write(f"{time.strftime('%X')} finished tracking in {seconds}s\n")
     frames = int(next(s for s in probe(video)["streams"] if s["codec_type"] == "video")["nb_frames"])

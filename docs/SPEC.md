@@ -125,7 +125,7 @@ Nothing beats bfloat16. Float16 and the faster MLX variant land inside its range
 
 Tracking, matting, the detail pass, `preview` and `window` each take the machine's one SAM slot, a flock on `~/.local/state/bagwork/sam.lock`. The step's worker inherits the lock's fd, so a killed build whose worker lives on still holds the slot. `sam-holder.json` beside it records who holds it.
 
-When both groups have work, short checks and longer jobs alternate. Within each group the oldest live ticket goes first. The holder record says which group took the last turn. No job interrupts the holder. A new arrival can change the projected wait count.
+When both groups have work, short checks and longer jobs alternate. Within each group the oldest live ticket goes first. The holder record says which group took the last turn. Only a build's tracking step gives the slot up early, as [Pausing a build](#pausing-a-build) describes. A new arrival can change the projected wait count.
 
 A `preview` qualifies for a short turn with at most 32 prompts across all objects. A `window` qualifies when the inclusive frame span times the number of distinct objects is at most 32. A step between listed frames changes what the sheet shows, but SAM still tracks the whole span. Builds, matte and detail passes always take long turns. Each pass queues separately.
 
@@ -134,6 +134,16 @@ A ticket in `sam-queue/` names the arrival number, pid and group. Waiters hold a
 While it waits, a step prints its place in line every 30 seconds, such as `waiting for SAM, 2 ahead`. The count leaves the holder out. The waiter at the front also prints who holds the slot and its progress, such as `waiting for SAM, 0 ahead, held by ...`. Waiters further back have not tried the lock, so they make no claim about it.
 
 While any waiter has an older ticket without a group, everyone follows arrival order. Jobs that predate tickets can still take a free slot ahead of the line. Once it holds the slot, it waits until `BAGWORK_MIN_FREE` percent of memory is free.
+
+### Pausing a build
+
+In the daily build logs up to 2026-12-24, 156 of 305 `preview` and `window` runs waited for the slot, about 310 s each on average. A build held it in 9 of 10 of their wait reports. Handing over between prompt groups would only halve that wait, because over half of the builds track one group.
+
+So `track.py` hands over between frames. After each tracked frame of a build it asks whether a short check is in line, once it has held the slot for `MIN_TURN`, 60 seconds. If one is, it saves the group's progress, exits with `PAUSED` and gives the slot back. `clips.py` joins the line again with ticket number 0, which puts the build ahead of every other long job. The turn rule sends the short check first, then the build. Only one SAM process is ever loaded.
+
+The saved progress holds the masks so far, the passes left to run, every prompted frame's output, and the tracked frames within 16 of where a remaining pass starts. SAM 2.1 reads no other past frame: it looks back 6 frames for mask memory and 15 for object pointers. A change to SAM's memory settings changes the distance, since `Turn.pause` takes it from the predictor. The file sits in a temporary folder that ends with the build, beside a hard link to the `clip.mp4` the build started on, because another command can replace the clip during the wait. If another build caches one of the group's objects meanwhile, the rest of the group starts over.
+
+A pause costs a reload of SAM and the frames. It also drops the image features held in memory [across prompt groups](#sharing-frames-across-prompt-groups). The next turn reads them [from disk](#frame-features-on-disk), or encodes them again when that cache is off or full. A worker whose build was killed never pauses, because nothing would resume it. Detail and matte passes don't pause.
 
 ### Window
 

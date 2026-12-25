@@ -1,10 +1,12 @@
 import contextlib
 import io
+import itertools
 import sys
 import tempfile
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -67,6 +69,107 @@ class FrameFeatures(unittest.TestCase):
             cache.remember(state)
         self.assertEqual(predictor.encoded, [0, 1, 2, 3, 2])
         self.assertIs(cache.frames[0][1]["vision_pos_enc"], cache.frames[1][1]["vision_pos_enc"])
+
+
+class RecurrentPredictor:
+    """Stands in for SAM. Each frame's mask depends on the outputs the real predictor would read at that frame."""
+
+    num_maskmem = 7
+    max_obj_ptrs_in_encoder = 16
+
+    def __init__(self):
+        self.tracked = []
+
+    def reset_state(self, state):
+        for key in track.OBJECT_STATE:
+            state[key] = {}
+
+    def add_new_points_or_box(self, state, frame_idx, obj_id, **_):
+        outputs = state["output_dict_per_obj"].setdefault(
+            obj_id, {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}}
+        )
+        outputs["cond_frame_outputs"][frame_idx] = frame_idx + obj_id + 1
+        return frame_idx, [obj_id], torch.ones(1, 1, 4, 5)
+
+    def propagate_in_video(self, state, start, count, *, reverse):
+        step = -1 if reverse else 1
+        for frame in range(start, start + step * (count + 1), step):
+            logits = []
+            for obj_id, outputs in state["output_dict_per_obj"].items():
+                cond, rest = outputs["cond_frame_outputs"], outputs["non_cond_frame_outputs"]
+                if frame not in cond:
+                    past = [rest.get(frame - step * k, 0) for k in range(1, self.max_obj_ptrs_in_encoder)]
+                    memory = sum(k * p for k, p in enumerate(past, start=1))
+                    rest[frame] = (sum(cond.values()) + memory) * 31 % 1009 + obj_id
+                value = cond.get(frame, rest.get(frame))
+                logits.append(torch.tensor([(value >> bit & 1) - 0.5 for bit in range(20)]).reshape(1, 4, 5))
+            self.tracked.append(frame)
+            yield frame, list(state["output_dict_per_obj"]), torch.stack(logits)
+
+
+@unittest.skipUnless(find_spec("sam2"), "track imports the pinned SAM predictor")
+class PausedTrack(unittest.TestCase):
+    def track(self, pause_every: int = 0) -> tuple[np.ndarray, list[int], int]:
+        """Track two objects first prompted at frame 25 of 60, and return the masks, the frames tracked and how often
+        it paused."""
+        prompts = [{"frame": f, "points": [[1, 1]], "avoid": []} for f in (25, 40)]
+        group = [{"cache": "a", "prompts": prompts[:1]}, {"cache": "b", "prompts": prompts}]
+        predictor: Any = RecurrentPredictor()
+        pauses = 0
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.redirect_stderr(io.StringIO()),
+            mock.patch.object(track, "MIN_TURN", 0),
+        ):
+            while True:
+                state = {"video_height": 4, "video_width": 5, "device": torch.device("cpu")}
+                turn = track.Turn(Path(tmp) / "paused.pt")
+                waiting = (n == pause_every for n in itertools.count(1))
+                with mock.patch.object(track, "quick_waiting", side_effect=waiting):
+                    try:
+                        masks = track.propagate(predictor, state, group, range(60), turn=turn)
+                        return masks.bits, predictor.tracked, pauses
+                    except SystemExit as stopped:
+                        self.assertEqual(stopped.code, track.PAUSED)
+                        pauses += 1
+
+    def test_pausing_anywhere_changes_no_mask_and_repeats_no_frame(self):
+        masks, tracked, _ = self.track()
+        for every in (1, 7, 20):
+            with self.subTest(pause_every=every):
+                resumed, frames, pauses = self.track(every)
+                self.assertGreater(pauses, 1)
+                np.testing.assert_array_equal(resumed, masks)
+                self.assertEqual(frames, tracked)
+
+    def test_a_group_that_lost_an_object_to_another_build_starts_over(self):
+        prompt = {"frame": 25, "points": [[1, 1]], "avoid": []}
+        group = [{"cache": name, "prompts": [prompt]} for name in "ab"]
+        state = {"video_height": 4, "video_width": 5, "device": torch.device("cpu")}
+        predictor: Any = RecurrentPredictor()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.redirect_stderr(io.StringIO()),
+            mock.patch.object(track, "MIN_TURN", 0),
+            mock.patch.object(track, "quick_waiting", side_effect=[False, True, *[False] * 200]),
+        ):
+            alone = track.propagate(predictor, state, group[1:], range(60))
+            turn = track.Turn(Path(tmp) / "paused.pt")
+            with self.assertRaises(SystemExit):
+                track.propagate(predictor, state, group, range(60), turn=turn)
+            again = track.propagate(predictor, state, group[1:], range(60), turn=turn)
+            np.testing.assert_array_equal(again.bits, alone.bits)
+
+    def test_a_build_keeps_the_slot_early_in_its_turn_and_when_orphaned(self):
+        turn = track.Turn(Path("unused"))
+        with mock.patch.object(track, "quick_waiting", return_value=True):
+            self.assertFalse(turn.over())
+            turn.started -= track.MIN_TURN
+            self.assertTrue(turn.over())
+            with mock.patch.object(track.os, "getppid", return_value=1):
+                self.assertFalse(turn.over())
+                turn.parent = 1
+                self.assertFalse(turn.over())
 
 
 @unittest.skipUnless(find_spec("sam2"), "the pinned SAM predictor is installed in the local SAM venv")
