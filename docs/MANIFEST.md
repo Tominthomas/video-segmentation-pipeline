@@ -11,16 +11,7 @@ A manifest is a JSON array of clip entries. `clips.py` reads it with `--manifest
 | `title` | string | yes | A short description of the play. |
 | `url` | string | yes | A YouTube or X post, or a direct link to a video file. `yt-dlp` fetches it. |
 | `start`, `end` | number | no | The window in seconds. Give both, or neither for the whole video. |
-| `hide` | array of `[x, y, w, h]` | no | Boxes blacked out in `thermal.mp4`, such as a score bug. |
-| `crop` | object | no | A window that zooms `thermal.mp4` onto the play. See [Crop](#crop). |
 | `track` | object | no | Prompts for SAM. An entry with `track` also gets `silhouette.mp4`. See [Track](#track). |
-
-## Crop
-
-| Key | Type | Meaning |
-|---|---|---|
-| `size` | `[w, h]` | The window's size. |
-| `path` | array of `[t, x, y]` | The window's top-left corner at `t` seconds. The window moves in a straight line between points and holds still before the first and after the last. |
 
 ## Track
 
