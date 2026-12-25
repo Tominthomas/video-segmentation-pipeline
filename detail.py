@@ -334,7 +334,7 @@ def run_model(crops: np.ndarray, prompted: dict[int, dict]) -> np.ndarray:
     import torch  # noqa: PLC0415 torch and SAM load only for the model run, so tests and renders skip them
     from sam2.sam2_video_predictor import SAM2VideoPredictor  # noqa: PLC0415
 
-    from track import MODEL  # noqa: PLC0415
+    from track import MODEL, open_state  # noqa: PLC0415
 
     device = os.environ.get("SAM_DEVICE") or (
         "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
@@ -348,7 +348,7 @@ def run_model(crops: np.ndarray, prompted: dict[int, dict]) -> np.ndarray:
         # offloaded state copies each mask to the CPU without waiting, and the masks propagation yields then read as
         # empty. One player's crop is small enough to keep on the device.
         with torch.inference_mode(), torch.autocast(device, dtype=torch.bfloat16):
-            state = predictor.init_state(tmp, offload_video_to_cpu=True, offload_state_to_cpu=False)
+            state = open_state(predictor, Path(tmp), offload_state=False)
             for j, prompt in sorted(prompted.items()):
                 clicks = prompt["points"] + prompt["avoid"]
                 predictor.add_new_points_or_box(

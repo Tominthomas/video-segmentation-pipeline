@@ -57,11 +57,19 @@ His shape differs little between small and large: their masks agree at a median 
 
 Objects with different first prompt frames run in separate groups so each group can start tracking forward and backward from its own prompt. SAM resets the objects between groups. Its image encoder sees the same pixels in each group, but the pinned predictor normally keeps features for just the last frame.
 
-On the Apple GPU, when at least two groups need tracking, `track.py` keeps frame features across those resets. It shares one set of position encodings for the fixed grid and keeps views of the already decoded CPU images. The cache lives for one track. Each group still writes its object masks as soon as it finishes. Single-group runs, including a single-object refine, use SAM's usual cache.
+On the Apple GPU, when at least two groups need tracking, `track.py` keeps frame features across those resets. It shares one set of position encodings for the fixed grid and keeps no images, which the predictor doesn't read on a hit. The cache lives for one track. Each group still writes its object masks as soon as it finishes. Single-group runs, including a single-object refine, use SAM's usual cache.
 
 After loading SAM, the worker estimates free memory from `memory_pressure`. It reserves the larger of 10 GiB and `BAGWORK_MIN_FREE` percent of physical memory, then uses at most 2 GiB of the remainder for feature maps. If there is no room it uses the usual cache. When the maps fill the budget, later frames run through the encoder as before.
 
 On 2026-12-14 the M4 tracked four objects in a 16-frame excerpt of the public replay with SAM 2.1 large. The test placed their earliest prompts on frames 1, 2, 8 and 11. One object had two prompts. In one run per version, encoder calls including warmup fell from 67 to 16 and worker wall time including startup fell from 65.44 s to 26.89 s. All 64 masks matched bit for bit. Both runs shared one slot hold, so the wait for the slot is excluded. This short test has unusually high reuse. It doesn't measure a whole first build.
+
+### Tracking memory
+
+SAM's loader decodes the whole clip before tracking and holds each frame as float32, 12 MiB at 1024 by 1024. `track.py` and `detail.py` give the predictor a list that decodes a frame when SAM asks for it. A preview or window then decodes only the frames it uses.
+
+SAM also keeps every tracked frame's object memory, but reads back at most 15 frames. `track.py` drops the rest as it goes. It keeps the frames beside the first prompt, which the backward pass starts from. Tracked masks stay at one bit a pixel from the GPU to `masks.npz`.
+
+On 2026-12-24 the M4 tracked three objects in two prompt groups through all 198 frames of the public replay, one run per version. Peak memory footprint fell from 9.36 to 5.77 GB. Wall time was 364 and 368 s, and every mask file was byte-identical. Assembling `masks.npz` for 11 cached objects, with nothing to track, fell from 2.83 to 0.70 GB.
 
 ### Tracking speed
 
