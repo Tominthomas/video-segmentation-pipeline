@@ -16,7 +16,6 @@ from detail import (  # noqa: E402
     components,
     despeckle,
     own,
-    points_to_crop,
     prompt_to_crop,
     prompts,
     to_crop,
@@ -45,9 +44,6 @@ class Coordinates(unittest.TestCase):
         self.assertEqual(crop.shape, (120, 90))
         ys, xs = np.nonzero(crop)
         self.assertEqual((xs.min(), xs.max() + 1, ys.min(), ys.max() + 1), (30, 60, 30, 90))
-
-    def test_clip_points_land_on_the_same_place_in_the_crop(self):
-        self.assertEqual(points_to_crop([(45, 30)], np.array([90, 30]), (3.0, 3.0)), [[45.0, 60.0]])
 
     def test_a_prompt_maps_corner_by_corner_and_keeps_avoid_points_in_the_crop(self):
         prompt = {"box": [40, 20, 50, 40], "points": [(45, 30)], "avoid": [(35, 15), (5, 5)]}
