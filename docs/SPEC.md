@@ -59,11 +59,33 @@ His shape differs little between small and large: their masks agree at a median 
 
 Objects with different first prompt frames run in separate groups so each group can start tracking forward and backward from its own prompt. SAM resets the objects between groups. Its image encoder sees the same pixels in each group, but the pinned predictor normally keeps features for just the last frame.
 
-On the Apple GPU, when at least two groups need tracking, `track.py` keeps frame features across those resets. It shares one set of position encodings for the fixed grid and keeps no images, which the predictor doesn't read on a hit. The cache lives for one track. Each group still writes its object masks as soon as it finishes. Single-group runs, including a single-object refine, use SAM's usual cache.
+On the Apple GPU, when at least two groups need tracking, `track.py` keeps frame features across those resets. It shares one set of position encodings for the fixed grid and keeps no images, which the predictor doesn't read on a hit. The cache lives for one track. Each group still writes its object masks as soon as it finishes. Single-group runs, including a single-object refine, use SAM's usual cache. Both look for a frame [on disk](#frame-features-on-disk) before encoding it.
 
 After loading SAM, the worker estimates free memory from `memory_pressure`. It reserves the larger of 10 GiB and `BAGWORK_MIN_FREE` percent of physical memory, then uses at most 2 GiB of the remainder for feature maps. If there is no room it uses the usual cache. When the maps fill the budget, later frames run through the encoder as before.
 
 On 2026-12-14 the M4 tracked four objects in a 16-frame excerpt of the public replay with SAM 2.1 large. The test placed their earliest prompts on frames 1, 2, 8 and 11. One object had two prompts. In one run per version, encoder calls including warmup fell from 67 to 16 and worker wall time including startup fell from 65.44 s to 26.89 s. All 64 masks matched bit for bit. Both runs shared one slot hold, so the wait for the slot is excluded. This short test has unusually high reuse. It doesn't measure a whole first build.
+
+### Frame features on disk
+
+A prompt fix tracks its object over the whole clip again, on frames SAM has already encoded. `track.py` keeps each frame's feature maps in `~/.cache/bagwork/sam-features`, shared by every worktree, and full tracks, windows and previews read them back. Every run still encodes frame zero as SAM starts. The detail pass doesn't, because its crops change with the player's mask. Only the job that holds the SAM slot runs `track.py` with a model, so the cache has no lock.
+
+**Key.** A clip's folder is named by a hash of `clip.mp4`, the first number in each layer of the loaded weights, the code that `session` in `track.py` reaches, `sam-requirements.txt`, the device and the operating system version. A frame's file is named by a hash of its JPEG. A change to any of them misses.
+
+**File.** Zstd level 1 over byte-shuffled maps, which is lossless and takes 6.14 MB a frame against 10.49 raw. One background thread compresses and writes, with at most two frames waiting. A file is written beside its final name and then renamed. Zstd's checksum turns a damaged file into a miss.
+
+**Space.** `BAGWORK_FEATURE_CACHE_GB` sets the cap, 4 by default, and 0 turns the cache off. Whole clips go, least recently used first, to stay under the cap and to keep 4 GB of disk free. The clip in use is never evicted. When it doesn't fit by itself, the frames already saved stay and the rest are encoded each time. A failed write also ends saving for that run and never fails the track. Space comes back only when a track, window or preview runs, so a disk that fills up between runs needs the folder deleted by hand.
+
+On 2026-12-24 the M4 ran `track.py` over 41 distinct frames of the public replay, with one object and two prompts, before and after this cache. Three alternating pairs, whole process, with the model load included:
+
+| Run | Before | Features on disk |
+|---|---|---|
+| Track the object again | 45.8 to 47.1 s | 14.2 to 14.3 s |
+| Window of 20 frames | 24.8 to 25.4 s | 8.5 to 8.7 s |
+| Preview of two prompts | 4.2 to 4.3 s | 2.7 to 3.0 s |
+
+Every mask file, window sheet and preview was byte-identical. Peak memory stayed at 4.0 GB. Saving the features of 40 frames took 244 MB and added about 1% to a first track, over four alternating pairs.
+
+First tracks gain nothing. A replay of 731 past runs with uncompressed features saved 2.6% of all recorded SAM time with a 4 GB cache and 5.4% with 8 GB.
 
 ### Tracking memory
 

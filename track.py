@@ -33,6 +33,7 @@ from sam2.sam2_video_predictor import SAM2VideoPredictor
 
 from clips import MIN_FREE, free_memory
 from corrections import WARN_LOSS, loss, mark, previous, warn_losses
+from feature_cache import CAP, FeatureCache, clip_key
 from sam import load_predictor
 from silhouette import TINTS, load
 
@@ -131,7 +132,58 @@ def session(clip: Path, offload_state: bool):
         predictor = load_predictor(device)
         # The predictor always stores its memory as bfloat16, so the whole run must autocast to match it.
         with torch.inference_mode(), torch.autocast(device, dtype=torch.bfloat16):
-            yield predictor, open_state(predictor, Path(tmp), offload_state), Path(tmp)
+            state = open_state(predictor, Path(tmp), offload_state)
+            with saved_features(predictor, state, clip):
+                yield predictor, state, Path(tmp)
+
+
+@contextmanager
+def saved_features(predictor: SAM2VideoPredictor, state: dict, clip: Path):
+    """Have SAM look for a frame's features on disk before it encodes the frame, and save the ones it does encode.
+
+    A frame read from disk lands in cached_features just as SAM leaves one it encoded, so FrameFeatures works the same
+    on both. Frame zero is encoded by every run, because init_state warms up on it.
+    """
+    # The first number of each layer tells two sets of weights apart without hashing hundreds of megabytes.
+    weights = torch.cat([layer.flatten()[:1] for layer in predictor.parameters()]).cpu().numpy().tobytes()
+    try:
+        cache = FeatureCache(clip_key(clip, state["device"].type, weights)) if CAP else None
+    except OSError as error:
+        print(f"not saving frame features: {error}", file=sys.stderr, flush=True)
+        cache = None
+    if cache is None:
+        yield
+        return
+    encode, device, images = predictor._get_image_feature, state["device"], state["images"]
+    positions = state["cached_features"][0][1]["vision_pos_enc"]
+    counts = {"read": 0, "encoded": 0}
+
+    def lookup(inference_state, frame_idx, batch_size):
+        if frame_idx in inference_state["cached_features"]:
+            return encode(inference_state, frame_idx, batch_size)
+        if maps := cache.load(images.paths[frame_idx]):
+            counts["read"] += 1
+            # numpy has no bfloat16, so those maps are stored as the int16 with the same bits.
+            tensors = [torch.from_numpy(m) for m in maps]
+            tensors = [(t.view(torch.bfloat16) if t.dtype == torch.int16 else t).to(device) for t in tensors]
+            # One blank pixel stands in for the image, as in FrameFeatures.
+            output = {"backbone_fpn": tensors, "vision_pos_enc": positions}
+            inference_state["cached_features"] = {frame_idx: (torch.empty(1, 1, 1, 1), output)}
+            return encode(inference_state, frame_idx, batch_size)
+        counts["encoded"] += 1
+        found = encode(inference_state, frame_idx, batch_size)
+        if cache.writing:
+            tensors = [t.cpu() for t in inference_state["cached_features"][frame_idx][1]["backbone_fpn"]]
+            maps = [(t.view(torch.int16) if t.dtype == torch.bfloat16 else t).numpy() for t in tensors]
+            cache.save(images.paths[frame_idx], maps)
+        return found
+
+    predictor._get_image_feature = lookup
+    try:
+        yield
+    finally:
+        cache.close()
+        print("frame features: {read} read from disk, {encoded} encoded".format(**counts), file=sys.stderr, flush=True)
 
 
 def feature_budget() -> int:
