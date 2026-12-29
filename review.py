@@ -52,14 +52,14 @@ def video_size(path: Path) -> tuple[int, int]:
 
 
 def frames_of(path: Path):
-    """Yield each frame of the video as an RGB array, decoded one at a time."""
+    """Yield each frame of the video as an RGB array, decoded one at a time and numbered as the tracker numbers them."""
     width, height = video_size(path)
-    decoder = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE
-    )
-    while chunk := decoder.stdout.read(width * height * 3):  # ty: ignore[missing-union-attribute] stdout=PIPE sets it
-        yield np.frombuffer(chunk, np.uint8).reshape(height, width, 3)
-    decoder.wait()
+    command = ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
+        while chunk := decoder.stdout.read(width * height * 3):  # ty: ignore[missing-union-attribute] stdout=PIPE sets it
+            yield np.frombuffer(chunk, np.uint8).reshape(height, width, 3)
+    if decoder.returncode:
+        sys.exit(f"ffmpeg failed to decode {path.name}")
 
 
 def overlay(image: np.ndarray, frame: int, masks: np.ndarray, ball, font) -> Image.Image:

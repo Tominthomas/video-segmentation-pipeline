@@ -409,7 +409,14 @@ class Manifest(unittest.TestCase):
 class Clean(unittest.TestCase):
     def test_it_frees_the_named_clips_sheets_and_keeps_what_costs_a_download_or_the_gpu(self):
         kept = ["build.json", "clip.mp4", "detail.npz", "masks.npz", "objects/a.npz", "silhouette.mp4", "source.mp4"]
-        scratch = ["contact.png", "preview/00001.png", "proposals/00001.png", "thermal.mp4", "window.png"]
+        scratch = [
+            "contact.png",
+            "preview/00001.png",
+            "proposals/00001.png",
+            "sheets/ball.jpg",
+            "thermal.mp4",
+            "window.png",
+        ]
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(clips, "MEDIA", Path(tmp)):
             for name in ("done", "other"):
                 for file in kept + scratch:

@@ -82,6 +82,8 @@ The replay has 198 frames and 11 objects. Budget about 20 minutes for the first 
 
 To see the masks, an overlay and the QC flags in a browser, run `python3 clips.py review <id>`.
 
+An agent can't watch a video, so it runs `python3 clips.py sheets <id>` instead. That writes stills of every rendered frame to `media/clips/<id>/sheets/` and prints the frames to look at first. [Review sheets](docs/SPEC.md#review-sheets) explains the marks.
+
 ## Add your own clip
 
 1. Find the moment. `python3 clips.py scout <url>` saves one frame per second and prints the path of a `sheet.html` labelled by second. Skip this step for a clip that is already cut.
@@ -143,6 +145,7 @@ Click **Preview clip** and play the silhouette to check the motion. The preview 
 | `qc.py` | flags the frames where a mask looks wrong, and a matte or detail pass that struggled, in `qc.json` |
 | `review.py` | writes `review.html`, an overlay with the QC flags |
 | `editor.py`, `editor.html` | preview and save corrections on the local review page |
+| `sheets.py` | writes the still sheets an agent reviews a clip from |
 | `propose.py`, `crops.py` | draw the numbered boxes and gridded zooms used to pick prompts |
 | `judge.py` | scores the shape thresholds against recorded human verdicts |
 | `leaks.py` | checks the repo and unpushed commits for real players |
@@ -164,7 +167,7 @@ Bagwork serves a render only when all of these hold:
 
 ## Free disk space
 
-`python3 clips.py clean --manifest FILE <id> ...` deletes a finished clip's preview, proposal, window, crop and review sheets, its contact sheet and the `thermal.mp4` that older builds made. It keeps the footage, masks, model passes and `silhouette.mp4`, so a later `build` needs no download and no SAM run. It ignores files the pipeline did not make.
+`python3 clips.py clean --manifest FILE <id> ...` deletes a finished clip's preview, proposal, window, crop, review and still sheets, its contact sheet and the `thermal.mp4` that older builds made. It keeps the footage, masks, model passes and `silhouette.mp4`, so a later `build` needs no download and no SAM run. Those sheet folders go whole, with anything you saved in them. Other files the pipeline did not make stay.
 
 ## Keep players secret
 
