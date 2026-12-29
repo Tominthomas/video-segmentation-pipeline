@@ -167,7 +167,7 @@ Bagwork serves a render only when all of these hold:
 
 ## Free disk space
 
-`python3 clips.py clean --manifest FILE <id> ...` deletes a finished clip's preview, proposal, window, crop, review and still sheets, its contact sheet and the `thermal.mp4` that older builds made. It keeps the footage, masks, model passes and `silhouette.mp4`, so a later `build` needs no download and no SAM run. It ignores files the pipeline did not make.
+`python3 clips.py clean --manifest FILE <id> ...` deletes a finished clip's preview, proposal, window, crop, review and still sheets, its contact sheet and the `thermal.mp4` that older builds made. It keeps the footage, masks, model passes and `silhouette.mp4`, so a later `build` needs no download and no SAM run. Those sheet folders go whole, with anything you saved in them. Other files the pipeline did not make stay.
 
 ## Keep players secret
 

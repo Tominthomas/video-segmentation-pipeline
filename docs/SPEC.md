@@ -178,7 +178,7 @@ Save accepts only the latest successful preview in the session. A new preview in
 
 `clips.py sheets` builds the clip, then `sheets.py` writes labeled stills covering every rendered frame. A frame where the ball has no position, or where he is off screen, is left out of that set. They show the source video, so they stay on this machine.
 
-- `balls-*.jpg` follows the ball. A ring marks the ball's position and size in the review page's colors, with the source of its position in the label. On a `mask` frame the render draws SAM's own shape, which can be less than the ring. A red `HIDDEN` label means the render draws no ball, and the dashed ring is only where the track would put it. `OUT OF CROP` means the render's crop leaves the ball out.
+- `balls-*.jpg` follows the ball. A ring marks the ball's position and size in the review page's colors, with the source of its position in the label. On a `mask` frame the render draws SAM's own shape, which can be less than the ring. A red `HIDDEN` label means the render draws no ball, and the dashed ring is only where the track would put it. `OUT OF CROP`, here and on the body sheets, means the render's crop leaves the ball or him out.
 - `body-*.jpg` follows the mystery player. Magenta outlines what is drawn white as him, from the matte or detail layer when the clip has one, plus any motion repair. It leaves out the few pixels a detail render fills between him and the ball. Cyan outlines the other players. Another player's limb inside the magenta is drawn as him.
 - `render-*.jpg` is the finished silhouette, small, to see each frame whole.
 
@@ -186,7 +186,7 @@ When the render crops the frame, an orange line on the ball and body sheets mark
 
 It first prints the spans where a flaw is most likely: no ball drawn, a ball position that was inferred, a ball drawn over another player, and frames where his SAM mask overlaps another player's or grows suddenly, whatever layer draws him. These are hints, not a review. A steady mask that holds a defender's arm for a second trips none of them.
 
-`--frames` limits the sheets to the frames around a fix and swaps `render-*.jpg` for `pair-*.jpg`, the source beside the silhouette.
+`--frames` limits the sheets and the printed spans to the frames around a fix, and swaps `render-*.jpg` for `pair-*.jpg`, the source beside the silhouette.
 
 ### Raw mask dips
 

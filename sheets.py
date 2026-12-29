@@ -51,6 +51,7 @@ PAIR_WIDE, PAIR_GRID = 480, (2, 5)
 BALL_SPAN, BALL_MIN = 6, 0.25
 HIS, THEIRS = (255, 0, 255), (0, 230, 255)
 CROP_COLOR = "#ff8c00"
+DIGITS = "[0-9]" * 4  # How a sheet's file name writes a frame, as a glob.
 # A drawn ball this far inside another player's mask, for this many frames, is probably in his hands.
 HELD_SHARE, HELD_FRAMES = 0.5, 4
 # His area over the median of the frames around it, and the pixels he shares with another player as a share of his.
@@ -63,31 +64,43 @@ def others(kinds: list[str], masks: np.ndarray, mystery: list[int]) -> np.ndarra
     return masks[[i for i, kind in enumerate(kinds) if kind == "player" and i not in mystery]].any(axis=0)
 
 
+def in_crop(mask: np.ndarray, window: np.ndarray) -> np.ndarray:
+    """The part of a [..., h, w] mask that the render's (x, y, width, height) crop shows."""
+    x, y, cw, ch = window
+    return mask[..., y : y + ch, x : x + cw]
+
+
 def ball_drawn(ball: np.ndarray, crops: np.ndarray) -> np.ndarray:
     """Per frame, whether any of the ball falls inside the crop the render shows."""
-    return np.array([b[y : y + ch, x : x + cw].any() for b, (x, y, cw, ch) in zip(ball, crops, strict=True)])
+    return np.array([in_crop(b, window).any() for b, window in zip(ball, crops, strict=True)])
 
 
-def ball_spans(
-    kinds: list[str], masks: np.ndarray, track: Track, drawn: np.ndarray, frames: range, mystery: list[int]
-) -> list[str]:
+def ball_suspects(
+    kinds: list[str], masks: np.ndarray, track: Track, crops: np.ndarray, frames: range, mystery: list[int]
+) -> dict[str, list[int]]:
     """The frames where the drawn ball is inferred, missing or on another player, which is where it is usually wrong.
     The masks hold the ball as the render draws it."""
-    seen = np.arange(frames.start, frames.stop)
-    lines = [f"no ball drawn {span(run)}" for run in runs(seen[~drawn[seen]])]
-    lines += [f"ball position inferred {span(run)}" for run in runs(seen[drawn[seen] & ~track.seen()[seen]])]
+    drawn = ball_drawn(masks[:, kinds.index("ball")], crops)
+    observed = track.seen()
     held = []
-    for f in seen[drawn[seen]]:
-        ball = masks[f, kinds.index("ball")]
-        if (ball & others(kinds, masks[f], mystery)).sum() >= HELD_SHARE * ball.sum():
-            held.append(f)
-    lines += [
-        f"ball drawn over another player {span(r)}" for r in runs(np.array(held)) if r[1] - r[0] + 1 >= HELD_FRAMES
-    ]
-    return lines
+    for f in frames:
+        if drawn[f]:
+            shown = in_crop(masks[f], crops[f])
+            ball = shown[kinds.index("ball")]
+            if (ball & others(kinds, shown, mystery)).sum() >= HELD_SHARE * ball.sum():
+                held.append(f)
+    return {
+        "no ball drawn": [f for f in frames if not drawn[f]],
+        "ball position inferred": [f for f in frames if drawn[f] and not observed[f]],
+        "ball drawn over another player": [
+            f for a, b in runs(np.array(held)) if b - a + 1 >= HELD_FRAMES for f in range(a, b + 1)
+        ],
+    }
 
 
-def body_spans(kinds: list[str], masks: np.ndarray, his: np.ndarray, frames: range, mystery: list[int]) -> list[str]:
+def body_suspects(
+    kinds: list[str], masks: np.ndarray, his: np.ndarray, frames: range, mystery: list[int]
+) -> dict[str, list[int]]:
     """The frames where his SAM mask overlaps another player's or suddenly grows, which is where it takes in a limb."""
     area = his.sum(axis=(1, 2)).astype(float)
     suspect = []
@@ -98,7 +111,16 @@ def body_spans(kinds: list[str], masks: np.ndarray, his: np.ndarray, frames: ran
         shared = (his[f] & others(kinds, masks[f], mystery)).sum()
         if area[f] > GROWTH * np.median(near) or shared > SHARED * area[f]:
             suspect.append(f)
-    return [f"his SAM mask may hold another player's limb {span(run)}" for run in runs(np.array(suspect, int))]
+    return {"his SAM mask may hold another player's limb": suspect}
+
+
+def spans(suspects: dict[str, list[int]], wanted: set[int]) -> list[str]:
+    """A line for each run of suspect frames among the ones the sheets show."""
+    return [
+        f"{why} {span(run)}"
+        for why, frames in suspects.items()
+        for run in runs(np.array([f for f in frames if f in wanted]))
+    ]
 
 
 def span(run: tuple[int, int]) -> str:
@@ -165,10 +187,11 @@ def body_tile(
     center = inside((box[0] + box[2]) / 2, side, image.shape[1]), inside((box[1] + box[3]) / 2, side, image.shape[0])
     picture, x0, y0, scale = crop(Image.fromarray(marked), center, side, BODY_TILE)
     pen = ImageDraw.Draw(picture)
+    shown = window is None or in_crop(him, window).any()
     if window is not None:
         mark_crop(pen, window, x0, y0, scale)
-    pen.rectangle((0, 0, 40, 17), fill="black")
-    pen.text((3, 1), str(frame), font=font, fill="white")
+    pen.rectangle((0, 0, 40 if shown else BODY_TILE, 17), fill="black" if shown else "#a00")
+    pen.text((3, 1), str(frame) if shown else f"{frame} OUT OF CROP", font=font, fill="white")
     pen.rectangle((0, 0, BODY_TILE - 1, BODY_TILE - 1), outline="#444")
     return picture
 
@@ -248,7 +271,7 @@ def clear(folder: Path) -> None:
     """Make the folder and delete the sheets of an earlier run, so none outlives the render it shows."""
     folder.mkdir(parents=True, exist_ok=True)
     for name in ("balls", "body", "render", "pair"):
-        for old in folder.glob(f"{name}-[0-9]*-[0-9]*.jpg"):
+        for old in folder.glob(f"{name}-{DIGITS}-{DIGITS}.jpg"):
             old.unlink()
 
 
@@ -268,9 +291,8 @@ def main() -> None:
     him = coverage(clip, kinds, masks, render)
     his = masks[:, mystery[0]] if len(mystery) == 1 else masks[:, mystery].any(axis=1)
 
-    ball = ball_drawn(masks[:, kinds.index("ball")], crops) if track else np.zeros(len(masks), bool)
-    lines = ball_spans(kinds, masks, track, ball, frames, mystery) if track else []
-    lines += body_spans(kinds, masks, his, frames, mystery)
+    suspects = ball_suspects(kinds, masks, track, crops, frames, mystery) if track else {}
+    lines = spans(suspects | body_suspects(kinds, masks, his, frames, mystery), wanted)
     print("\n    ".join(["  look at these frames first:", *lines]) if lines else "  no suspect spans")
     print(f"  sheets in {folder}:")
     clear(folder)
@@ -278,7 +300,7 @@ def main() -> None:
     balls, bodies = Sheets(folder, "balls", BALL_GRID), Sheets(folder, "body", BODY_GRID)
     paired = spec["frames"] is not None
     finals = Sheets(folder, "pair", PAIR_GRID) if paired else Sheets(folder, "render", RENDER_GRID)
-    boxes = shapes(his)[1]
+    ball = ball_drawn(masks[:, kinds.index("ball")], crops) if track else None
     side = max(mask_height(["player"], his[:, None]) * 1.35, 160) if his.any() else 0
     missing = set(wanted)
     silhouettes = enumerate(frames_of(Path(spec["silhouette"])), frames.start)
@@ -291,14 +313,15 @@ def main() -> None:
         missing.remove(frame)
         finals.add(frame, render_tile(frame, silhouette, font, image if paired else None))
         window = crops[frame] if tuple(crops[frame]) != (0, 0, w, h) else None
-        if track and not np.isnan(track.xy[frame]).any():
+        if track and ball is not None and not np.isnan(track.xy[frame]).any():
             wide = max(BALL_SPAN * 2 * track.radius[frame], BALL_MIN * h)
             balls.add(frame, ball_tile(image, frame, track, ball[frame], window, wide, font))
-        if not np.isnan(boxes[frame]).any():
-            x0, y0, x1, y1 = boxes[frame]
-            tall = max(side, (x1 - x0) * 1.1, (y1 - y0) * 1.1)
+        white = him(frame)
+        if white.any():
+            box = shapes(white[None])[1][0]
+            tall = max(side, (box[2] - box[0]) * 1.1, (box[3] - box[1]) * 1.1)
             theirs = others(kinds, masks[frame], mystery)
-            bodies.add(frame, body_tile(image, frame, him(frame), theirs, boxes[frame], window, tall, font))
+            bodies.add(frame, body_tile(image, frame, white, theirs, box, window, tall, font))
     for _ in silhouettes:  # ffmpeg complains about a closed pipe unless it is read to the end
         pass
     for sheet in (balls, bodies, finals):
