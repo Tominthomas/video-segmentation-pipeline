@@ -37,33 +37,26 @@ REFINE_COLORS = {"points": "lime", "avoid": "red"}
 
 
 def frames_at(clip: Path, frames: list[int]) -> dict[int, np.ndarray]:
-    """The listed frames of the video as RGB arrays, decoded in one ffmpeg pass."""
+    """The listed frames of the video as RGB arrays, numbered as the tracker numbers them.
+
+    When the video starts after the audio, ffmpeg's output repeats the first frame to fill the gap. Its select filter
+    runs before that, so it numbers every later frame one lower than the masks do.
+    """
     width, height = video_size(clip)
-    pick = "+".join(f"eq(n\\,{f})" for f in frames)
-    raw = subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            str(clip),
-            "-vf",
-            f"select={pick}",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ],
-        capture_output=True,
-        check=True,
-    ).stdout
-    images = np.frombuffer(raw, np.uint8).reshape(-1, height, width, 3)
+    size = width * height * 3
+    count = str(max(frames) + 1)
+    command = ["ffmpeg", "-v", "error", "-i", str(clip), "-frames:v", count, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    images = {}
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
+        chunks = iter(lambda: decoder.stdout.read(size), b"")  # ty: ignore[missing-union-attribute] stdout=PIPE sets it
+        for n, chunk in enumerate(chunks):
+            if n in frames:
+                images[n] = np.frombuffer(chunk, np.uint8).reshape(height, width, 3)
+    if decoder.returncode:
+        sys.exit(f"ffmpeg failed to decode {clip.name}")
     if len(images) != len(frames):
         sys.exit(f"{clip.name} has {len(images)} of the frames asked for; the last is {frames[-1]}")
-    return dict(zip(frames, images, strict=True))
+    return images
 
 
 def tile(
