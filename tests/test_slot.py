@@ -188,6 +188,122 @@ class Tracking(SlotCase):
         self.assertEqual(art.ledger["track"]["objects"], 1)
 
 
+class ClipFolder(SlotCase):
+    """Two commands on one clip at once. Each opens the clip's folder itself, as two processes would."""
+
+    def setUp(self):
+        super().setUp()
+        patches = [
+            mock.patch.multiple(clips, MEDIA=self.state, fetch=self.fetch, encode=self.encode, sam_python=mock.Mock()),
+            mock.patch.object(clips, "probe", return_value={"streams": [{"codec_type": "video", "nb_frames": "9"}]}),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.first, self.second = CLIP, clips.replace(CLIP, url="second cut")
+        self.folder = self.state / "clips" / CLIP.id
+
+    def fetch(self, clip: clips.Clip, out: Path) -> None:
+        out.write_text(clip.url)
+
+    def encode(self, src: Path, out: Path, *_args, **_kwargs) -> None:
+        footage = src.read_text()
+        time.sleep(0.1)
+        out.write_text(footage)
+
+    def ledger(self) -> dict:
+        return json.loads((self.folder / "build.json").read_text())
+
+    def track(self, worker) -> clips.Artifacts:
+        """Track the first cut with worker standing in for track.py."""
+        art, _, video = clips.normalized(self.first)
+        objects = [{"kind": "player", "cache": str(self.folder / "missing.npz")}]
+        with mock.patch.object(clips, "comparison", return_value=None), mock.patch.object(clips, "venv_step", worker):
+            art.make("masks.npz", ["first"], lambda out: clips.track_masks(self.first, art, video, objects, out))
+        return art
+
+    def test_two_cuts_made_at_once_never_mix(self):
+        for _ in range(3):
+            threads, failed = [], []
+
+            def make(clip: clips.Clip, failed: list = failed) -> None:
+                try:
+                    art, _, video = clips.normalized(clip)
+                    self.assertEqual((video.read_text(), self.ledger()), (clip.url, art.ledger))
+                    art.unlock()
+                except (AssertionError, AttributeError, OSError) as error:
+                    failed.append(error)
+
+            for clip in (self.first, self.second):
+                threads.append(threading.Thread(target=make, args=(clip,), daemon=True))
+                threads[-1].start()
+            for thread in threads:
+                thread.join(10)
+            self.assertEqual(failed, [])
+
+    def test_a_build_stops_when_another_command_changed_the_cut_it_tracked(self):
+        def worker(_clip, _script, _src, _spec, out, *_args, **_kwargs) -> bool:
+            clips.normalized(self.second)[0].unlock()
+            out.write_text("masks of the first cut")
+            return True
+
+        with self.assertRaisesRegex(SystemExit, r"another command changed clip.mp4"):
+            self.track(worker)
+        self.assertNotIn("masks.npz", self.ledger())
+        self.assertEqual(self.ledger()["source.mp4"], clips.recipe_key(["second cut", None, None]))
+
+    def test_a_build_keeps_what_another_command_recorded_while_it_tracked(self):
+        def worker(_clip, _script, _src, _spec, out, *_args, **_kwargs) -> bool:
+            art = clips.normalized(self.first)[0]
+            art.make("other.json", ["other"], lambda other: other.write_text("other"))
+            art.unlock()
+            out.write_text("masks")
+            return True
+
+        art = self.track(worker)
+        self.assertIn("other.json", art.ledger)
+        self.assertEqual((self.folder / "masks.npz").read_text(), "masks")
+
+    def test_a_check_of_the_same_clip_runs_in_the_pause_it_asked_for(self):
+        ran = []
+
+        def check() -> None:
+            clips.normalized(self.first)[0].unlock()
+            with sam_slot(self.first, "preview", quick=True):
+                ran.append("preview")
+
+        thread = threading.Thread(target=check, daemon=True)
+
+        def worker(_clip, _script, _src, _spec, out, *_args, **_kwargs) -> bool:
+            ran.append("build")
+            if len(ran) == 1:
+                thread.start()
+                until(clips.quick_waiting)
+                return False
+            out.write_text("masks")
+            return True
+
+        self.track(worker)
+        thread.join(10)
+        self.assertEqual(ran, ["build", "preview", "build"])
+
+    def test_a_killed_command_leaves_its_clip_free(self):
+        clips.normalized(self.first)[0].unlock()
+        hold = "import sys, clips; from pathlib import Path; clips.Artifacts(Path(sys.argv[1])).lock(); print(1, flush=True); input()"
+        with subprocess.Popen(
+            [sys.executable, "-c", hold, str(self.folder)], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        ) as holder:
+            assert holder.stdout
+            self.addCleanup(holder.kill)
+            holder.stdout.readline()
+            waiter = threading.Thread(target=lambda: clips.normalized(self.first)[0].unlock(), daemon=True)
+            waiter.start()
+            until(lambda: "waiting for another command on sample" in self.out.getvalue())
+            holder.kill()
+            waiter.join(10)
+            self.assertFalse(waiter.is_alive())
+
+
 class Slot(SlotCase):
     def setUp(self):
         super().setUp()
