@@ -13,6 +13,7 @@ mask, and draws each refine's keep and avoid points. The sheet shows the source 
 """
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -20,7 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from detail import Detail, scale, to_crop
-from review import HIDDEN_COLOR, SOURCE_COLORS, frames_of, video_size
+from review import HIDDEN_COLOR, SOURCE_COLORS, video_size
 from silhouette import ball_track, dilate, erode, load, others_of
 
 TILE = 480
@@ -41,7 +42,18 @@ def frames_at(clip: Path, frames: list[int]) -> dict[int, np.ndarray]:
     When the video starts after the audio, ffmpeg's output repeats the first frame to fill the gap. Its select filter
     runs before that, so it numbers every later frame one lower than the masks do.
     """
-    images = {n: image for n, image in enumerate(frames_of(clip)) if n in frames}
+    width, height = video_size(clip)
+    size = width * height * 3
+    count = str(max(frames) + 1)
+    command = ["ffmpeg", "-v", "error", "-i", str(clip), "-frames:v", count, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    images = {}
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
+        chunks = iter(lambda: decoder.stdout.read(size), b"")  # ty: ignore[missing-union-attribute] stdout=PIPE sets it
+        for n, chunk in enumerate(chunks):
+            if n in frames:
+                images[n] = np.frombuffer(chunk, np.uint8).reshape(height, width, 3)
+    if decoder.returncode:
+        sys.exit(f"ffmpeg failed to decode {clip.name}")
     if len(images) != len(frames):
         sys.exit(f"{clip.name} has {len(images)} of the frames asked for; the last is {frames[-1]}")
     return images
