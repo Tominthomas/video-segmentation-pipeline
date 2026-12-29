@@ -6,8 +6,8 @@
 DIR is the folder of real manifests, $BAGWORK_CONTENT by default. Every top-level *.json in it that is a list of clip
 entries gives its players' full and last names, its clip ids and each id's first word. The clips in DIR/approved give
 their ids too. The players and ids in fixtures/clips.json are public, so they never count. A last name that
-docs/SPEC.md also uses as an ordinary lowercase word counts only as part of the full name. Commit messages are the
-ones on HEAD that origin/main lacks.
+docs/SPEC.md also uses as an ordinary lowercase word counts only as part of the full name. Accents don't matter, so
+a name matches with or without them. Commit messages are the ones on HEAD that origin/main lacks.
 """
 
 import json
@@ -15,10 +15,16 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SUFFIXES = {"Jr", "Sr", "II", "III", "IV"}
+
+
+def unaccented(text: str) -> str:
+    """The text with each accented letter as its plain one, so "José" and "Jose" compare equal."""
+    return "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
 
 
 def terms_of(entries: list[dict]) -> set[str]:
@@ -30,7 +36,7 @@ def terms_of(entries: list[dict]) -> set[str]:
             terms |= {player, names[-1]}
         if clip_id := entry.get("id"):
             terms |= {clip_id, clip_id.split("-")[0] + "-"}
-    return {t for t in terms if len(t.rstrip("-")) >= 3}
+    return {unaccented(t) for t in terms if len(t.rstrip("-")) >= 3}
 
 
 def ordinary_words() -> set[str]:
@@ -69,6 +75,10 @@ def unpushed() -> list[str]:
     return git("rev-list", "origin/main..HEAD" if verify.returncode == 0 else "HEAD").split()
 
 
+def matches(found: re.Pattern, text: str) -> list[str]:
+    return [m[0] for m in found.finditer(unaccented(text))]
+
+
 def leaks(found: re.Pattern) -> list[str]:
     """Each line of a tracked file, and each unpushed commit message, that matches."""
     hits = []
@@ -77,10 +87,10 @@ def leaks(found: re.Pattern) -> list[str]:
         if not name or not path.is_file():
             continue
         for n, line in enumerate(path.read_bytes().decode(errors="ignore").splitlines(), 1):
-            hits += [f"{name}:{n}: {m[0]}" for m in found.finditer(line)]
+            hits += [f"{name}:{n}: {hit}" for hit in matches(found, line)]
     for commit in unpushed():
         message = git("log", "-1", "--format=%B", commit)
-        hits += [f"commit {commit[:8]}: {m[0]}" for m in found.finditer(message)]
+        hits += [f"commit {commit[:8]}: {hit}" for hit in matches(found, message)]
     return hits
 
 
