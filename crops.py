@@ -13,7 +13,6 @@ mask, and draws each refine's keep and avoid points. The sheet shows the source 
 """
 
 import json
-import subprocess
 import sys
 from pathlib import Path
 
@@ -21,7 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from detail import Detail, scale, to_crop
-from review import HIDDEN_COLOR, SOURCE_COLORS, video_size
+from review import HIDDEN_COLOR, SOURCE_COLORS, frames_of, video_size
 from silhouette import ball_track, dilate, erode, load, others_of
 
 TILE = 480
@@ -37,33 +36,15 @@ REFINE_COLORS = {"points": "lime", "avoid": "red"}
 
 
 def frames_at(clip: Path, frames: list[int]) -> dict[int, np.ndarray]:
-    """The listed frames of the video as RGB arrays, decoded in one ffmpeg pass."""
-    width, height = video_size(clip)
-    pick = "+".join(f"eq(n\\,{f})" for f in frames)
-    raw = subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            str(clip),
-            "-vf",
-            f"select={pick}",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ],
-        capture_output=True,
-        check=True,
-    ).stdout
-    images = np.frombuffer(raw, np.uint8).reshape(-1, height, width, 3)
+    """The listed frames of the video as RGB arrays, numbered as the tracker numbers them.
+
+    When the video starts after the audio, ffmpeg's output repeats the first frame to fill the gap. Its select filter
+    runs before that, so it numbers every later frame one lower than the masks do.
+    """
+    images = {n: image for n, image in enumerate(frames_of(clip)) if n in frames}
     if len(images) != len(frames):
         sys.exit(f"{clip.name} has {len(images)} of the frames asked for; the last is {frames[-1]}")
-    return dict(zip(frames, images, strict=True))
+    return images
 
 
 def tile(
