@@ -174,6 +174,20 @@ Save accepts only the latest successful preview in the session. A new preview in
 
 `build.json` remembers the player's object index, object cache name, clip recipe and mask recipe. Comparisons read that one object cache and skip stale footage, a changed mystery index or a cache that now belongs to another object. For older builds the ordered mask recipe hash can identify the previous cache when only the mystery player's prompts changed. If it cannot, build once before editing to establish the baseline.
 
+### Review sheets
+
+`clips.py sheets` builds the clip, then `sheets.py` writes labeled stills covering every rendered frame. A frame where the ball has no position, or where he is off screen, is left out of that set. They show the source video, so they stay on this machine.
+
+- `balls-*.jpg` follows the ball. A ring marks the ball's position and size in the review page's colors, with the source of its position in the label. On a `mask` frame the render draws SAM's own shape, which can be less than the ring. A red `HIDDEN` label means the render draws no ball, and the dashed ring is only where the track would put it. `OUT OF CROP` means the render's crop leaves the ball out.
+- `body-*.jpg` follows the mystery player. Magenta outlines what is drawn white as him, from the matte or detail layer when the clip has one, plus any motion repair. It leaves out the few pixels a detail render fills between him and the ball. Cyan outlines the other players. Another player's limb inside the magenta is drawn as him.
+- `render-*.jpg` is the finished silhouette, small, to see each frame whole.
+
+When the render crops the frame, an orange line on the ball and body sheets marks the crop's edge. The ball, the crop and his outline come from the functions `silhouette.py` renders with. Frames are numbered as the tracker numbers them, and the command fails if either video ends before a frame it needs.
+
+It first prints the spans where a flaw is most likely: no ball drawn, a ball position that was inferred, a ball drawn over another player, and frames where his SAM mask overlaps another player's or grows suddenly, whatever layer draws him. These are hints, not a review. A steady mask that holds a defender's arm for a second trips none of them.
+
+`--frames` limits the sheets to the frames around a fix and swaps `render-*.jpg` for `pair-*.jpg`, the source beside the silhouette.
+
 ### Raw mask dips
 
 `qc.py` looks for a loss of area over one or two frames between two larger masks of the mystery player. Both neighbors must be visible and average over 1,000 pixels. Each affected frame must fall more than 20% below that average. On a single prompted frame, a drop of more than 5% below the average also flags even if one neighbor is smaller. A player moving toward the camera can lose a shoe while his mask grows. The flag reports the largest share lost and uses clip frame numbers, limited to the render.

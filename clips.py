@@ -12,6 +12,8 @@
                                                                 objects tracked over a few frames, to check a refine
   python3 clips.py propose [--manifest FILE] id --frames 0-180:20,195
                                                                 numbered player and ball boxes to prompt by
+  python3 clips.py sheets [--manifest FILE] id [--frames 140-160]
+                                                       build, then stills of every frame, suspects listed first
   python3 clips.py review [--manifest FILE] id         build, then a local review.html with overlay and QC
   python3 clips.py review --edit --manifest FILE id   mark, preview and save a mystery player correction
   python3 clips.py crops [--manifest FILE] id --frames 140-160:4,171 --box x0,y0,x1,y1
@@ -85,6 +87,7 @@ QC = ROOT / "qc.py"
 PROPOSE = ROOT / "propose.py"
 REVIEW = ROOT / "review.py"
 CROPS = ROOT / "crops.py"
+SHEETS = ROOT / "sheets.py"
 MATTE = ROOT / "matte.py"
 DETAIL = ROOT / "detail.py"
 # MatAnyone 2 lives outside the checkout, in its own venv, so every worktree shares one install (docs/SPEC.md#matting).
@@ -1068,6 +1071,7 @@ SCRATCH = (
     "proposals",
     "review",
     "review.html",
+    "sheets",
     "window.png",
     "thermal.mp4",  # Older builds made one.
 )
@@ -1219,6 +1223,25 @@ def crops(clip: Clip, frames: list[int], box: list[int] | None, detail: bool) ->
     elif box is None:
         sys.exit("crops needs --box, or --detail for the detail pass's own crops")
     venv_step(clip, CROPS, video, sheet, art.folder / ("detail.png" if detail else "crops.png"))
+
+
+def sheets(clip: Clip, frames: list[int] | None) -> None:
+    """Build the clip, then write a still of every rendered frame to its sheets/ folder, for a reviewer who can't watch
+    video. It prints the suspect spans first (see sheets.py)."""
+    if not clip.track:
+        sys.exit(f"{clip.id} has no track to review")
+    if not build([clip]):
+        sys.exit(1)
+    art, source, video = normalized(clip)
+    objects = track_objects(clip.track, art.folder, art.ledger["clip.mp4"])
+    render = prepare_shape(clip, art, source, render_spec(clip, clip.track, window_seconds(clip, source)), objects)
+    spec = {
+        "masks": str(art.folder / "masks.npz"),
+        "render": render,
+        "silhouette": str(art.folder / "silhouette.mp4"),
+        "frames": frames,
+    }
+    venv_step(clip, SHEETS, video, spec, art.folder / "sheets")
 
 
 def preview_inputs(art: Artifacts, objects: list[dict], folder: Path) -> Artifacts:
@@ -1434,6 +1457,10 @@ def command_line() -> argparse.ArgumentParser:
     crops_cmd.add_argument("--frames", type=frame_list, required=True)
     crops_cmd.add_argument("--box", type=lambda text: [int(v) for v in text.split(",")])
     crops_cmd.add_argument("--detail", action="store_true", help="each frame's detail crop with his owned mask")
+    sheets_cmd = sub.add_parser("sheets")
+    sheets_cmd.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
+    sheets_cmd.add_argument("id")
+    sheets_cmd.add_argument("--frames", type=frame_list, help="only these frames; every rendered frame by default")
     window_cmd = sub.add_parser("window")
     window_cmd.add_argument("--manifest", type=Path, default=SAMPLE_MANIFEST)
     window_cmd.add_argument("id")
@@ -1469,6 +1496,7 @@ def main() -> None:
         "review": review,
         "crops": lambda clip: crops(clip, args.frames, args.box, args.detail),
         "window": lambda clip: window(clip, args.frames, args.objects),
+        "sheets": lambda clip: sheets(clip, args.frames),
     }
     if args.command in one_clip:
         clip = next((c for c in clips if c.id == args.id), None)
