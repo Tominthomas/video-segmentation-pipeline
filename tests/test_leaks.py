@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from leaks import pattern, secret_terms  # noqa: E402
+from leaks import matches, pattern, secret_terms  # noqa: E402
 
 
 class Leaks(unittest.TestCase):
@@ -18,15 +18,16 @@ class Leaks(unittest.TestCase):
         entry = {"id": "doe-2026-den-drive", "player": "Jane Doe", "title": "Drive", "url": "https://x.com/a/status/1"}
         junior = {**entry, "id": "jackson-2026-mem-block", "player": "Jaren Jackson Jr."}
         frame = {**entry, "id": "frame-2024-nyk-drive", "player": "Pat Frame"}
+        accented = {**entry, "id": "nunez-2025-bos-dunk", "player": "José Núñez"}
         fixture = json.loads((ROOT / "fixtures" / "clips.json").read_text())
-        (content / "clips-doe.json").write_text(json.dumps([entry, junior, frame, *fixture]))
+        (content / "clips-doe.json").write_text(json.dumps([entry, junior, frame, accented, *fixture]))
         (content / "judgments.json").write_text(json.dumps({"clips": {}}))
         (content / "approved").mkdir()
         (content / "approved" / "quill-2017-okc-drive.mp4").touch()
         self.found = pattern(secret_terms(content))
 
     def hits(self, text: str) -> list[str]:
-        return [m[0] for m in self.found.finditer(text)]
+        return matches(self.found, text)
 
     def test_names_ids_and_id_prefixes_are_found(self):
         self.assertEqual(self.hits("Jane Doe's drive"), ["Jane Doe"])
@@ -44,3 +45,9 @@ class Leaks(unittest.TestCase):
         self.assertEqual(self.hits("Frame 12 is dropped"), [])
         self.assertEqual(self.hits("Pat Frame's drive"), ["Pat Frame"])
         self.assertEqual(self.hits("`frame-2024-nyk-drive`"), ["frame-2024-nyk-drive"])
+
+    def test_a_name_is_found_with_or_without_its_accents(self):
+        self.assertEqual(self.hits("Jose Nunez's dunk"), ["Jose Nunez"])
+        self.assertEqual(self.hits("José Núñez's dunk"), ["Jose Nunez"])
+        self.assertEqual(self.hits("Nun\u0303ez's dunk"), ["Nunez"])
+        self.assertEqual(self.hits("Döe's dunk"), ["Doe"])
