@@ -102,6 +102,10 @@ class ShortFetch(unittest.TestCase):
             patch = mock.patch.object(clips, name, fake)
             patch.start()
             self.addCleanup(patch.stop)
+        # These tests stand for several commands in turn, and only a command's exit drops its lock.
+        patch = mock.patch.object(clips.Artifacts, "lock")
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def download(self, cmd: list[str]) -> str:
         Path(cmd[cmd.index("-o") + 1]).write_text(self.arrives)

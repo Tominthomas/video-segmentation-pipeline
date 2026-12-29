@@ -29,6 +29,16 @@ with take_ticket(Path(sys.argv[1])):
 """
 
 
+LOCK_AND_HANG = """
+import sys, time
+from pathlib import Path
+from clips import Artifacts
+Artifacts(Path(sys.argv[1])).lock()
+print("locked", flush=True)
+time.sleep(60)
+"""
+
+
 def until(condition) -> None:
     deadline = time.monotonic() + 10
     while not condition():
@@ -170,7 +180,8 @@ class Tracking(SlotCase):
         art, video, seen = clips.Artifacts(self.state), self.state / "clip.mp4", []
         video.write_text("first cut")
 
-        def worker(_clip, _script, src, *_args, **_kwargs) -> bool:
+        def worker(_clip, _script, src, _spec, out, *_args, **_kwargs) -> bool:
+            out.touch()
             seen.append((src.read_text(), json.loads(clips.SAM_HOLDER.read_text())["command"]))
             replacement = self.state / "new.mp4"
             replacement.write_text("second cut")
@@ -247,7 +258,7 @@ class ClipFolder(SlotCase):
             out.write_text("masks of the first cut")
             return True
 
-        with self.assertRaisesRegex(SystemExit, r"another command changed clip.mp4"):
+        with self.assertRaisesRegex(SystemExit, r"another command changed source.mp4 and clip.mp4"):
             self.track(worker)
         self.assertNotIn("masks.npz", self.ledger())
         self.assertEqual(self.ledger()["source.mp4"], clips.recipe_key(["second cut", None, None]))
@@ -289,14 +300,13 @@ class ClipFolder(SlotCase):
 
     def test_a_killed_command_leaves_its_clip_free(self):
         clips.normalized(self.first)[0].unlock()
-        hold = "import sys, clips; from pathlib import Path; clips.Artifacts(Path(sys.argv[1])).lock(); print(1, flush=True); input()"
         with subprocess.Popen(
-            [sys.executable, "-c", hold, str(self.folder)], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            [sys.executable, "-c", LOCK_AND_HANG, str(self.folder)], cwd=ROOT, stdout=subprocess.PIPE
         ) as holder:
             assert holder.stdout
             self.addCleanup(holder.kill)
             holder.stdout.readline()
-            waiter = threading.Thread(target=lambda: clips.normalized(self.first)[0].unlock(), daemon=True)
+            waiter = threading.Thread(target=clips.normalized, args=(self.first,), daemon=True)
             waiter.start()
             until(lambda: "waiting for another command on sample" in self.out.getvalue())
             holder.kill()

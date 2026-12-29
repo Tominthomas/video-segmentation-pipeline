@@ -47,8 +47,7 @@ class Corrections(unittest.TestCase):
         ledger = folder / "build.json"
         ledger.write_text('{"clip.mp4":"version one"}')
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            objects = [{"cache": str(cache)}]
-            inputs = clips.preview_inputs(clips.Artifacts(folder), objects, Path(tmp))
+            inputs = clips.Artifacts(folder).pin(Path(tmp))
             ledger.write_text('{"clip.mp4":"version two"}')
             for path in (cache, folder / "clip.mp4", folder / "masks.npz"):
                 replacement = folder / "replacement"

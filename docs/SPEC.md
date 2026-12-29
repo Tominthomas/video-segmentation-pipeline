@@ -141,9 +141,17 @@ In the daily build logs up to 2026-12-24, 156 of 305 `preview` and `window` runs
 
 So `track.py` hands over between frames. After each tracked frame of a build it asks whether a short check is in line, once it has held the slot for `MIN_TURN`, 60 seconds. If one is, it saves the group's progress, exits with `PAUSED` and gives the slot back. `clips.py` joins the line again with ticket number 0, which puts the build ahead of every other long job. The turn rule sends the short check first, then the build. Only one SAM process is ever loaded.
 
-The saved progress holds the masks so far, the passes left to run, every prompted frame's output, and the tracked frames within 16 of where a remaining pass starts. SAM 2.1 reads no other past frame: it looks back 6 frames for mask memory and 15 for object pointers. A change to SAM's memory settings changes the distance, since `Turn.pause` takes it from the predictor. The file sits in a temporary folder that ends with the build, beside a hard link to the `clip.mp4` the build started on, because another command can replace the clip during the wait. If another build caches one of the group's objects meanwhile, the rest of the group starts over.
+The saved progress holds the masks so far, the passes left to run, every prompted frame's output, and the tracked frames within 16 of where a remaining pass starts. SAM 2.1 reads no other past frame: it looks back 6 frames for mask memory and 15 for object pointers. A change to SAM's memory settings changes the distance, since `Turn.pause` takes it from the predictor. The file sits in a temporary folder that ends with the build, beside [hard links to the files](#one-command-at-a-time-in-a-clips-folder) the build started on, because another command can replace them during the wait. If another build caches one of the group's objects meanwhile, the rest of the group starts over.
 
 A pause costs a reload of SAM and the frames. It also drops the image features held in memory [across prompt groups](#sharing-frames-across-prompt-groups). The next turn reads them [from disk](#frame-features-on-disk), or encodes them again when that cache is off or full. A worker whose build was killed never pauses, because nothing would resume it. Detail and matte passes don't pause.
+
+### One command at a time in a clip's folder
+
+`build`, `preview`, `window`, `propose`, `crops`, `review` and `clean` each lock the clip's folder while they read or write its files. Without that, two commands on one clip could each write `build.json` from their own copy of it, or rename each other's temp file, and a later build would trust masks tracked on another cut. The lock is a flock on the folder itself. The kernel drops it when the command ends, even by a kill, and it does not pass to workers. A waiting command says so every 30 seconds.
+
+No command waits for the SAM slot, or holds it, with a folder locked. So the two locks can't deadlock, and a short check of the clip a build is tracking can join the line, which is what makes that build pause. For each SAM step the command hard-links the footage, masks and `build.json` into a temp folder, unlocks, and runs SAM on the links. Then it gives the slot back, locks the folder again and rereads `build.json`. If another command remade the footage, or for a detail or matte pass the masks, the build drops the step's result and exits asking for another run. Object masks it tracked stay cached, since their names hold the cut they came from.
+
+`preview` and `window` write their pictures while they hold the slot, which keeps two of them apart. `approve` takes no lock, because it checks the copy it made.
 
 ### Window
 
