@@ -197,16 +197,78 @@ def recipe_key(recipe: list) -> str:
     return hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
 
 
+def lock_folder(folder: Path) -> int:
+    """Wait for the clip's folder and return the fd that holds its lock until closed. It is a flock on the folder
+    itself, so the kernel drops it however the command ends."""
+    held = os.open(folder, os.O_RDONLY)
+    reported = float("-inf")
+    while not try_flock(held):
+        if time.monotonic() - reported >= WAIT_REPORT:
+            print(f"  waiting for another command on {folder.name}", flush=True)
+            reported = time.monotonic()
+        time.sleep(0.1)
+    return held
+
+
 class Artifacts:
     """Rebuilds an output only when its recipe changed.
 
     It writes through a temp file so a crash never leaves a half-written artifact.
+
+    A command holds the folder's lock while it reads or writes there, and never while it waits for or holds the SAM
+    slot (docs/SPEC.md#one-command-at-a-time-in-a-clips-folder).
     """
 
     def __init__(self, folder: Path):
         self.folder = folder
         self.ledger_path = folder / "build.json"
         self.ledger = json.loads(self.ledger_path.read_text()) if self.ledger_path.exists() else {}
+        self.held: int | None = None
+
+    def lock(self) -> None:
+        """Lock the clip's folder and load what the last command recorded."""
+        self.held = lock_folder(self.folder)
+        self.ledger = json.loads(self.ledger_path.read_text()) if self.ledger_path.exists() else {}
+
+    def unlock(self) -> None:
+        if self.held is not None:
+            os.close(self.held)
+            self.held = None
+
+    def relock(self, *inputs: str) -> None:
+        """Lock the folder again after a SAM step, exiting if another command remade an input the step read."""
+        before = self.ledger
+        self.lock()
+        if changed := [name for name in inputs if self.ledger.get(name) != before.get(name)]:
+            sys.exit(
+                f"{self.folder.name}: another command changed {' and '.join(changed)} while this one used SAM, so its "
+                "result was dropped. Run it again"
+            )
+
+    @contextmanager
+    def lent(self):
+        """Unlock the folder for a SAM step, yielding its files as they are now, hard-linked in a temp folder that
+        also takes the step's output. Another command can replace the originals meanwhile."""
+        with tempfile.TemporaryDirectory(dir=self.folder) as tmp:
+            inputs = self.pin(Path(tmp))
+            self.unlock()
+            yield inputs
+
+    def pin(self, folder: Path) -> Artifacts:
+        (folder / "objects").mkdir()
+        (folder / "build.json").write_text(json.dumps(self.ledger))
+        for name in ("source.mp4", "clip.mp4", "masks.npz"):
+            if (self.folder / name).exists():
+                (folder / name).hardlink_to(self.folder / name)
+        for masks in (self.folder / "objects").glob("[!.]*.npz"):
+            (folder / "objects" / masks.name).hardlink_to(masks)
+        return Artifacts(folder)
+
+    def record(self) -> None:
+        """Write the ledger through a temp file, so a kill can't leave half of it."""
+        tmp = self.ledger_path.with_name(".tmp-build.json")
+        tmp.write_text(json.dumps(self.ledger, indent=2))
+        tmp.replace(self.ledger_path)
 
     def current(self, name: str, recipe: list) -> bool:
         return (self.folder / name).exists() and self.ledger.get(name) == recipe_key(recipe)
@@ -215,16 +277,18 @@ class Artifacts:
         target = self.folder / name
         if self.current(name, recipe):
             return target
-        tmp = target.with_name(f".tmp-{target.name}")
-        tmp.unlink(missing_ok=True)
+        for left_by_a_killed_build in self.folder.glob(f".tmp-*-{name}"):
+            left_by_a_killed_build.unlink()
+        # A killed build's worker can live on and write to its own temp file, so each build names its own.
+        tmp = target.with_name(f".tmp-{os.getpid()}-{name}")
         build(tmp)
         # Forget the old recipe first, or a build killed between the swap and its record would pass the new file off as
         # the old recipe's.
         if self.ledger.pop(name, None):
-            self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
+            self.record()
         tmp.replace(target)
         self.ledger[name] = recipe_key(recipe)
-        self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
+        self.record()
         print(f"  built {name}")
         return target
 
@@ -348,7 +412,7 @@ def sam_holder() -> str:
     return f"{holder['clip']} {holder['command']} ({pid}) for {minutes}m{seconds:02d}s{progress}"
 
 
-def try_flock(file: IO) -> bool:
+def try_flock(file: IO | int) -> bool:
     """Take the file's exclusive flock if no other open of it holds one, and say whether it did."""
     try:
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -538,21 +602,22 @@ def track_masks(clip: Clip, art: Artifacts, video: Path, objects: list[dict], ou
     # Fail before queueing for the slot; venv_step checks again once the slot is held.
     sam_python(clip)
     missing = sum(not Path(obj["cache"]).exists() for obj in objects)
-    spec = {"objects": objects, "compare": comparison(clip, art, video, objects)}
     log = art.folder / "track.log"
     # A fresh log per masks build, so the last run's progress never reads as this one's.
     if not missing:
         log.write_text(f"{time.strftime('%X')} all {len(objects)} objects cached, nothing to track\n")
-        venv_step(clip, TRACK, video, spec, out)
+        venv_step(clip, TRACK, video, {"objects": objects, "compare": comparison(clip, art, video, objects)}, out)
         return
     log.write_text(f"{time.strftime('%X')} queued, waiting for the SAM slot\n")
     print(f"  tracking {missing} of {len(objects)} objects, progress in {log}", flush=True)
     seconds, turns, finished = 0.0, 0, False
-    with tempfile.TemporaryDirectory(dir=art.folder) as tmp:
-        spec["paused"] = str(Path(tmp) / "paused.pt")
-        # Another command can replace clip.mp4 while this one waits. Every turn must track the footage it started on.
-        pinned = Path(tmp) / video.name
-        pinned.hardlink_to(video)
+    with art.lent() as inputs:
+        pinned, made = inputs.folder / video.name, inputs.folder / out.name
+        spec = {
+            "objects": objects,
+            "compare": comparison(clip, inputs, pinned, objects),
+            "paused": str(inputs.folder / "paused.pt"),
+        }
         while not finished:
             with sam_slot(clip, "build", log, resumed=turns > 0) as slot:
                 with log.open("a") as f:
@@ -560,11 +625,13 @@ def track_masks(clip: Clip, art: Artifacts, video: Path, objects: list[dict], ou
                         f"{time.strftime('%X')} slot acquired, loading SAM for {missing} of {len(objects)} objects\n"
                     )
                 started = time.monotonic()
-                finished = venv_step(clip, TRACK, pinned, spec, out, log, slot=slot)
+                finished = venv_step(clip, TRACK, pinned, spec, made, log, slot=slot)
                 seconds += time.monotonic() - started
             turns += 1
             if not finished:
                 print("  paused tracking for a short check, next in line to resume", flush=True)
+        art.relock("source.mp4", "clip.mp4")
+        made.replace(out)
     seconds = round(seconds, 1)
     with log.open("a") as f:
         f.write(f"{time.strftime('%X')} finished tracking in {seconds}s\n")
@@ -707,9 +774,14 @@ def matte_step(clip: Clip, art: Artifacts, source: Path, spec: dict, out: Path) 
     log = art.folder / "matte.log"
     log.write_text(f"{time.strftime('%X')} queued, waiting for the SAM slot\n")
     print(f"  matting the mystery player, progress in {log}", flush=True)
-    with sam_slot(clip, "matte", log) as slot:
-        started = time.monotonic()
-        venv_step(clip, MATTE, source, spec, out, log, slot=slot, python=MATTE_PYTHON)
+    with art.lent() as inputs:
+        made = inputs.folder / out.name
+        spec = {**spec, "clip": str(inputs.folder / "clip.mp4"), "masks": str(inputs.folder / "masks.npz")}
+        with sam_slot(clip, "matte", log) as slot:
+            started = time.monotonic()
+            venv_step(clip, MATTE, inputs.folder / source.name, spec, made, log, slot=slot, python=MATTE_PYTHON)
+        art.relock("source.mp4", "clip.mp4", "masks.npz")
+        made.replace(out)
     with log.open("a") as f:
         f.write(f"{time.strftime('%X')} finished matting in {time.monotonic() - started:.1f}s\n")
 
@@ -719,9 +791,14 @@ def detail_step(clip: Clip, art: Artifacts, source: Path, spec: dict, out: Path)
     log = art.folder / "detail.log"
     log.write_text(f"{time.strftime('%X')} queued, waiting for the SAM slot\n")
     print(f"  tracking the mystery player in detail, progress in {log}", flush=True)
-    with sam_slot(clip, "detail", log) as slot:
-        started = time.monotonic()
-        venv_step(clip, DETAIL, source, spec, out, log, slot=slot)
+    with art.lent() as inputs:
+        made = inputs.folder / out.name
+        spec = {**spec, "clip": str(inputs.folder / "clip.mp4"), "masks": str(inputs.folder / "masks.npz")}
+        with sam_slot(clip, "detail", log) as slot:
+            started = time.monotonic()
+            venv_step(clip, DETAIL, inputs.folder / source.name, spec, made, log, slot=slot)
+        art.relock("source.mp4", "clip.mp4", "masks.npz")
+        made.replace(out)
     with log.open("a") as f:
         f.write(f"{time.strftime('%X')} finished the detail pass in {time.monotonic() - started:.1f}s\n")
 
@@ -774,11 +851,8 @@ def prepare_shape(clip: Clip, art: Artifacts, source: Path, render: dict, object
 def with_detail(clip: Clip, art: Artifacts, source: Path, render: dict, objects: list[dict]) -> dict:
     """The render spec with "detail" set to the clip's detail.npz, made first if its recipe changed."""
     assert clip.track is not None, "only a tracked clip has a render spec"
-    folder = art.folder
     mystery = render["mystery"][0]
     spec = {
-        "clip": str(folder / "clip.mp4"),
-        "masks": str(folder / "masks.npz"),
         "mystery": mystery,
         "frames": render.get("frames"),
         "refines": clip.track["objects"][mystery].get("detail", []),
@@ -804,10 +878,7 @@ def with_matte(clip: Clip, art: Artifacts, source: Path, render: dict, objects: 
     if reason := matte_missing():
         print(f"  matte: off, {reason}; rendering SAM's silhouette. docs/SPEC.md#matting installs it")
         return render
-    folder = art.folder
     spec = {
-        "clip": str(folder / "clip.mp4"),
-        "masks": str(folder / "masks.npz"),
         "mystery": render["mystery"][0],
         "frames": render.get("frames"),
         "weights": str(MATTE_WEIGHTS),
@@ -959,10 +1030,12 @@ def verify(outputs: dict[str, Path], lengths: dict[str, float]) -> list[str]:
 
 
 def normalized(clip: Clip) -> tuple[Artifacts, Path, Path]:
-    """The clip's artifacts, its fetched source, and the 720p 30 fps clip.mp4 that tracking and the variants read."""
+    """The clip's artifacts, its fetched source, and the 720p 30 fps clip.mp4 that tracking and the variants read, with
+    the clip's folder locked."""
     folder = MEDIA / "clips" / clip.id
     folder.mkdir(parents=True, exist_ok=True)
     art = Artifacts(folder)
+    art.lock()
     window = [clip.url, clip.start, clip.end]
     if art.current("source.mp4", window) and (problem := short_window(clip, folder / "source.mp4")):
         # Every other recipe holds source.mp4's recipe, not its content, so a new fetch alone would leave them current.
@@ -977,53 +1050,60 @@ def normalized(clip: Clip) -> tuple[Artifacts, Path, Path]:
     return art, source, video
 
 
+def build_clip(clip: Clip) -> tuple[Artifacts, bool]:
+    """Make the clip's outputs, returning its artifacts with the folder still locked, and whether they verify."""
+    print(clip.id)
+    art, source, video = normalized(clip)
+    folder = art.folder
+    expected = window_seconds(clip, source)
+    outputs = {"clip.mp4": video}
+    trimmed = {}
+    if clip.track:
+        spec = clip.track
+        render = render_spec(clip, spec, expected)
+        if "frames" in render:
+            trimmed["silhouette.mp4"] = (render["frames"][1] - render["frames"][0]) / FPS
+        objects = track_objects(spec, folder, art.ledger["clip.mp4"])
+        (folder / "objects").mkdir(exist_ok=True)
+        masks = art.make(
+            "masks.npz",
+            mask_recipe(objects),
+            lambda out: track_masks(clip, art, outputs["clip.mp4"], objects, out),
+        )
+        remember_player(art, objects, render["mystery"])
+        render = prepare_shape(clip, art, source, render, objects)
+        shape_path = next((render[k] for k in ("matte", "detail") if k in render), None)
+        shaped = shape_inputs(art, shape_path)
+        check_masks(clip, art, render, objects, shaped)
+        motion = []
+        if render.get("motion_repairs"):
+            motion = [(ROOT / "motion.py").read_text(), CROPS.read_text(), art.ledger["clip.mp4"]]
+            print(f"  motion repair: frames {render['motion_repairs']}")
+        outputs["silhouette.mp4"] = art.make(
+            "silhouette.mp4",
+            [render, SILHOUETTE.read_text(), ENCODE, art.ledger["masks.npz"], *shaped, *motion],
+            lambda out: silhouette(clip, masks, render, out),
+        )
+    lengths = {name: trimmed.get(name, expected) for name in outputs}
+    art.make(
+        "contact.png",
+        [art.ledger[n] for n in outputs],
+        lambda out: contact_sheet({outputs[n]: lengths[n] for n in outputs}, out),
+    )
+    problems = verify(outputs, lengths)
+    for p in problems:
+        print(f"  FAIL {p}")
+    if not problems:
+        print(f"  ok: {', '.join(outputs)} verified, sheet at {folder / 'contact.png'}")
+    return art, not problems
+
+
 def build(clips: list[Clip]) -> bool:
     ok = True
     for clip in clips:
-        print(clip.id)
-        art, source, video = normalized(clip)
-        folder = art.folder
-        expected = window_seconds(clip, source)
-        outputs = {"clip.mp4": video}
-        trimmed = {}
-        if clip.track:
-            spec = clip.track
-            render = render_spec(clip, spec, expected)
-            if "frames" in render:
-                trimmed["silhouette.mp4"] = (render["frames"][1] - render["frames"][0]) / FPS
-            objects = track_objects(spec, folder, art.ledger["clip.mp4"])
-            (folder / "objects").mkdir(exist_ok=True)
-            masks = art.make(
-                "masks.npz",
-                mask_recipe(objects),
-                lambda out: track_masks(clip, art, outputs["clip.mp4"], objects, out),
-            )
-            remember_player(art, objects, render["mystery"])
-            render = prepare_shape(clip, art, source, render, objects)
-            shape_path = next((render[k] for k in ("matte", "detail") if k in render), None)
-            shaped = shape_inputs(art, shape_path)
-            check_masks(clip, art, render, objects, shaped)
-            motion = []
-            if render.get("motion_repairs"):
-                motion = [(ROOT / "motion.py").read_text(), CROPS.read_text(), art.ledger["clip.mp4"]]
-                print(f"  motion repair: frames {render['motion_repairs']}")
-            outputs["silhouette.mp4"] = art.make(
-                "silhouette.mp4",
-                [render, SILHOUETTE.read_text(), ENCODE, art.ledger["masks.npz"], *shaped, *motion],
-                lambda out: silhouette(clip, masks, render, out),
-            )
-        lengths = {name: trimmed.get(name, expected) for name in outputs}
-        art.make(
-            "contact.png",
-            [art.ledger[n] for n in outputs],
-            lambda out: contact_sheet({outputs[n]: lengths[n] for n in outputs}, out),
-        )
-        problems = verify(outputs, lengths)
-        for p in problems:
-            print(f"  FAIL {p}")
-        if not problems:
-            print(f"  ok: {', '.join(outputs)} verified, sheet at {folder / 'contact.png'}")
-        ok = ok and not problems
+        art, verified = build_clip(clip)
+        ok = ok and verified
+        art.unlock()
     return ok
 
 
@@ -1042,7 +1122,7 @@ def approve(clips: list[Clip], approved: Path) -> bool:
             continue
         dest = approved / f"{clip.id}.mp4"
         # The check reads the copy, so a build that rewrites silhouette.mp4 mid-approve can't slip past it.
-        tmp = approved / f".tmp-{clip.id}.mp4"
+        tmp = approved / f".tmp-{os.getpid()}-{clip.id}.mp4"
         shutil.copyfile(render, tmp)
         try:
             problem = render_problem(probe(tmp), tmp.stat().st_size)
@@ -1076,14 +1156,18 @@ SCRATCH = (
 def clean(clips: list[Clip]) -> bool:
     """Delete each clip's SCRATCH. Its footage, masks, model passes and silhouette.mp4 stay."""
     for clip in clips:
+        folder = MEDIA / "clips" / clip.id
+        held = lock_folder(folder) if folder.exists() else None
         freed = 0
-        for path in (MEDIA / "clips" / clip.id / name for name in SCRATCH):
+        for path in (folder / name for name in SCRATCH):
             if path.is_dir():
                 freed += sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
                 shutil.rmtree(path)
             elif path.exists():
                 freed += path.stat().st_size
                 path.unlink()
+        if held is not None:
+            os.close(held)
         print(f"{clip.id}: freed {freed / 1e6:.1f} MB")
     return True
 
@@ -1101,7 +1185,7 @@ def remember_player(art: Artifacts, objects: list[dict], mystery: list[int]) -> 
         }
     if art.ledger.get("player") != player:
         art.ledger["player"] = player
-        art.ledger_path.write_text(json.dumps(art.ledger, indent=2))
+        art.record()
 
 
 def prior_cache(art: Artifacts, objects: list[dict], player: int) -> Path | None:
@@ -1144,9 +1228,8 @@ def preview(clip: Clip) -> None:
     if not clip.track:
         sys.exit(f"{clip.id} has no track prompts to preview")
     art, _, video = normalized(clip)
-    out = art.folder / "preview"
-    shutil.rmtree(out, ignore_errors=True)
-    preview_masks(clip, art, video, out)
+    with art.lent() as inputs:
+        preview_masks(clip, inputs, inputs.folder / video.name, art.folder / "preview")
 
 
 def preview_masks(clip: Clip, art: Artifacts, video: Path, out: Path) -> None:
@@ -1155,6 +1238,8 @@ def preview_masks(clip: Clip, art: Artifacts, video: Path, out: Path) -> None:
     spec = {"objects": objects, "compare": comparison(clip, art, video, objects)}
     prompts = sum(len(obj["prompts"]) for obj in objects)
     with sam_slot(clip, "preview", quick=prompts <= QUICK_LIMIT) as slot:
+        # The slot also keeps two previews of one clip out of each other's folder.
+        shutil.rmtree(out, ignore_errors=True)
         venv_step(clip, TRACK, video, spec, out, flags=("--preview",), slot=slot)
 
 
@@ -1177,14 +1262,16 @@ def window(clip: Clip, frames: list[int], chosen: list[int]) -> None:
     if unknown := [i for i in chosen if not 0 <= i < len(objects)]:
         sys.exit(f"{clip.id} has objects 0 to {len(objects) - 1}, not {', '.join(map(str, unknown))}")
     selected = sorted(set(chosen))
-    spec = {
-        "objects": objects,
-        "window": {"objects": selected, "frames": frames},
-        "compare": comparison(clip, art, video, objects),
-    }
     work = (max(frames) - min(frames) + 1) * len(selected)
-    with sam_slot(clip, "window", quick=work <= QUICK_LIMIT) as slot:
-        venv_step(clip, TRACK, video, spec, art.folder / "window.png", flags=("--window",), slot=slot)
+    with art.lent() as inputs:
+        pinned = inputs.folder / video.name
+        spec = {
+            "objects": objects,
+            "window": {"objects": selected, "frames": frames},
+            "compare": comparison(clip, inputs, pinned, objects),
+        }
+        with sam_slot(clip, "window", quick=work <= QUICK_LIMIT) as slot:
+            venv_step(clip, TRACK, pinned, spec, art.folder / "window.png", flags=("--window",), slot=slot)
 
 
 def crops(clip: Clip, frames: list[int], box: list[int] | None, detail: bool) -> None:
@@ -1221,29 +1308,14 @@ def crops(clip: Clip, frames: list[int], box: list[int] | None, detail: bool) ->
     venv_step(clip, CROPS, video, sheet, art.folder / ("detail.png" if detail else "crops.png"))
 
 
-def preview_inputs(art: Artifacts, objects: list[dict], folder: Path) -> Artifacts:
-    """Pin the files the page shows. A later build can replace the same clip's files while the editor is open."""
-    (folder / "objects").mkdir()
-    (folder / "build.json").write_text(json.dumps(art.ledger))
-    for name in ("clip.mp4", "masks.npz"):
-        (folder / name).hardlink_to(art.folder / name)
-    for obj in objects:
-        cache = Path(obj["cache"])
-        dest = folder / "objects" / cache.name
-        if cache.exists() and not dest.exists():
-            dest.hardlink_to(cache)
-    if json.loads(art.ledger_path.read_bytes()) != art.ledger:
-        sys.exit("The build changed. Restart review to load the latest clip.")
-    return Artifacts(folder)
-
-
 def review(clip: Clip, target: editor.Target | None = None) -> None:
     """Build the clip, then write review.html in its folder. The page shows source video, so it stays local."""
     if not clip.track:
         sys.exit(f"{clip.id} has no track to review")
-    if not build([clip]):
+    art, verified = build_clip(clip)
+    if not verified:
         sys.exit(1)
-    art, source, video = normalized(clip)
+    source, video = art.folder / "source.mp4", art.folder / "clip.mp4"
     spec = clip.track
     render = render_spec(clip, spec, window_seconds(clip, source))
     objects = track_objects(spec, art.folder, art.ledger["clip.mp4"])
@@ -1265,7 +1337,8 @@ def review(clip: Clip, target: editor.Target | None = None) -> None:
                 pinned = Path(tmp) / original.name
                 pinned.hardlink_to(original)
                 baseline[name] = str(pinned)
-        inputs = preview_inputs(art, objects, Path(tmp))
+        # A later build can replace the same clip's files while the editor is open.
+        inputs = art.pin(Path(tmp))
 
         def render_preview(track: dict, frame: int) -> bytes:
             with tempfile.TemporaryDirectory() as out:
@@ -1283,6 +1356,7 @@ def review(clip: Clip, target: editor.Target | None = None) -> None:
 
         session = editor.Editor(target, frames, size, render_preview, render_ball)
         server, url = editor.server(session, editor.review_page(art.folder, target.player))
+        art.unlock()
         with server:
             print(f"  Open {url} to correct the mask. Press Ctrl+C to stop.")
             try:
