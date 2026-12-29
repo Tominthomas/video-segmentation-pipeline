@@ -17,7 +17,9 @@ class Leaks(unittest.TestCase):
         content = Path(tmp.name)
         entry = {"id": "doe-2026-den-drive", "player": "Jane Doe", "title": "Drive", "url": "https://x.com/a/status/1"}
         junior = {**entry, "id": "jackson-2026-mem-block", "player": "Jaren Jackson Jr."}
-        (content / "clips-doe.json").write_text(json.dumps([entry, junior]))
+        frame = {**entry, "id": "frame-2024-nyk-drive", "player": "Pat Frame"}
+        fixture = json.loads((ROOT / "fixtures" / "clips.json").read_text())
+        (content / "clips-doe.json").write_text(json.dumps([entry, junior, frame, *fixture]))
         (content / "judgments.json").write_text(json.dumps({"clips": {}}))
         (content / "approved").mkdir()
         (content / "approved" / "quill-2017-okc-drive.mp4").touch()
@@ -37,3 +39,8 @@ class Leaks(unittest.TestCase):
     def test_the_public_fixture_and_ordinary_words_are_not(self):
         self.assertEqual(self.hits("Ray Allen's corner three, ray-allen-2013-finals-g6-corner-three"), [])
         self.assertEqual(self.hits("Doesn't matter, a doe in the den-drive"), [])
+
+    def test_a_last_name_the_spec_uses_as_a_word_counts_only_in_the_full_name(self):
+        self.assertEqual(self.hits("Frame 12 is dropped"), [])
+        self.assertEqual(self.hits("Pat Frame's drive"), ["Pat Frame"])
+        self.assertEqual(self.hits("`frame-2024-nyk-drive`"), ["frame-2024-nyk-drive"])

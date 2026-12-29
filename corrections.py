@@ -1,6 +1,6 @@
 """Compare a proposed SAM mask with the same player index in the last build."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import numpy as np
@@ -37,11 +37,13 @@ def loss(before: np.ndarray, after: np.ndarray) -> float:
     return np.count_nonzero(before & ~after) / max(1, np.count_nonzero(before))
 
 
-def warn_losses(spec: dict, objects: list[dict], masks: np.ndarray) -> None:
-    """Check every frame on a full re-track, including frames no preview showed."""
+def warn_losses(
+    spec: dict, objects: list[dict], shape: tuple[int, ...], player_mask: Callable[[int], np.ndarray]
+) -> None:
+    """Check every frame on a full re-track, including frames no preview showed. shape is that of masks.npz."""
     player = spec["player"]
-    for frame, old in previous(spec, objects, range(len(masks)), masks.shape):
-        share = loss(old, masks[frame, player])
+    for frame, old in previous(spec, objects, range(shape[0]), shape):
+        share = loss(old, player_mask(frame))
         if share >= WARN_LOSS:
             print(f"  CHECK frame {frame}: object {player} lost {share:.1%} of its last mask")
 

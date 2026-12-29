@@ -42,6 +42,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import cache
 from itertools import pairwise, zip_longest
 from pathlib import Path
 from typing import IO, Any
@@ -108,12 +109,16 @@ SAM_LOCK = Path.home() / ".local" / "state" / "bagwork" / "sam.lock"
 SAM_HOLDER = SAM_LOCK.with_name("sam-holder.json")
 SAM_QUEUE = SAM_LOCK.with_name("sam-queue")
 QUICK_LIMIT = 32
+# track.py's exit code when it saved its progress to let a short check have the slot (docs/SPEC.md#the-sam-slot).
+PAUSED = 75
 WAIT_REPORT = 30
 MIN_FREE = int(os.environ.get("BAGWORK_MIN_FREE", "30"))
 
 # The best rendition fetch downloads. add reports its size, so a source is judged by what the build will use. A direct
 # link to a video file reports no height, so it falls through to the file itself.
 FETCH_FORMAT = "bv*[height<=1080]+ba/b[height<=1080]/b"
+# How far, in seconds, a video's length may be from the length asked for.
+LENGTH_TOLERANCE = 0.25
 SCENE_SCORE_CUT = 0.4
 TOOLS = ("ffmpeg", "ffprobe", "yt-dlp")
 
@@ -203,19 +208,32 @@ class Artifacts:
         self.ledger_path = folder / "build.json"
         self.ledger = json.loads(self.ledger_path.read_text()) if self.ledger_path.exists() else {}
 
+    def current(self, name: str, recipe: list) -> bool:
+        return (self.folder / name).exists() and self.ledger.get(name) == recipe_key(recipe)
+
     def make(self, name: str, recipe: list, build) -> Path:
         target = self.folder / name
-        recipe_hash = recipe_key(recipe)
-        if target.exists() and self.ledger.get(name) == recipe_hash:
+        if self.current(name, recipe):
             return target
         tmp = target.with_name(f".tmp-{target.name}")
         tmp.unlink(missing_ok=True)
         build(tmp)
+        # Forget the old recipe first, or a build killed between the swap and its record would pass the new file off as
+        # the old recipe's.
+        if self.ledger.pop(name, None):
+            self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
         tmp.replace(target)
-        self.ledger[name] = recipe_hash
+        self.ledger[name] = recipe_key(recipe)
         self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
         print(f"  built {name}")
         return target
+
+    def clear(self) -> None:
+        """Forget every artifact, and delete the object masks, which are current for as long as they exist."""
+        if (objects := self.folder / "objects").exists():
+            shutil.rmtree(objects)
+        self.ledger = {}
+        self.ledger_path.unlink(missing_ok=True)
 
 
 def fetch(clip: Clip, out: Path) -> None:
@@ -238,6 +256,26 @@ def fetch(clip: Clip, out: Path) -> None:
             clip.url,
         ]
     )
+    if problem := short_window(clip, out):
+        sys.exit(
+            f"{clip.id}: {problem}. Either the download was cut off, so run it again, or the window runs past the end "
+            "of the video"
+        )
+
+
+def short_window(clip: Clip, source: Path) -> str | None:
+    """What a fetched window asked for and what arrived, if its video is short, or None. yt-dlp and ffmpeg exit 0 when
+    the connection drops partway. The audio can still be whole, so only the video stream's length counts."""
+    if clip.start is None or clip.end is None:
+        return None
+    info = probe(source)
+    lengths = [
+        s.get("duration", info["format"].get("duration", 0)) for s in info["streams"] if s["codec_type"] == "video"
+    ]
+    wanted, got = clip.end - clip.start, float(lengths[0]) if lengths else 0.0
+    if lengths and wanted - got <= LENGTH_TOLERANCE:
+        return None
+    return f"asked for {wanted:.2f}s of video, {clip.start}s to {clip.end}s, and got {got:.2f}s"
 
 
 def encode(src: Path, out: Path, vf: str) -> None:
@@ -255,17 +293,19 @@ def venv_step(
     flags: tuple[str, ...] = (),
     slot: int | None = None,
     python: Path | None = None,
-) -> None:
+) -> bool:
     """Run a pipeline script in a venv, the SAM venv by default, exiting on failure. A held SAM slot's fd passes to
-    the script."""
+    the script. False means track.py paused and needs another run to finish."""
     python = python or sam_python(clip)
     with tempfile.TemporaryDirectory() as tmp, Path(log or os.devnull).open("a") as log_file:
         spec_path = Path(tmp) / "spec.json"
         spec_path.write_text(json.dumps(spec))
         cmd = [str(python), str(script), *flags, str(src), str(spec_path), str(out)]
         stderr = log_file if log else None
-        if subprocess.run(cmd, stderr=stderr, pass_fds=() if slot is None else (slot,), check=False).returncode != 0:
-            sys.exit(f"{clip.id}: {script.name} failed" + (f", see {log}" if log else ""))
+        code = subprocess.run(cmd, stderr=stderr, pass_fds=() if slot is None else (slot,), check=False).returncode
+    if code not in (0, PAUSED):
+        sys.exit(f"{clip.id}: {script.name} failed" + (f", see {log}" if log else ""))
+    return code == 0
 
 
 def free_memory() -> int:
@@ -345,11 +385,12 @@ def queue_lock(queue: Path):
 
 
 @contextmanager
-def take_ticket(queue: Path, *, quick: bool = False):
+def take_ticket(queue: Path, *, quick: bool = False, resumed: bool = False):
+    """Join the line. A resumed job already had its turn cut short, so it goes ahead of its group."""
     with queue_lock(queue):
         last = max((int(path.name.split("-")[0]) for path in queue.glob("[0-9]*")), default=0)
         lane = "quick" if quick else "batch"
-        ticket = Ticket(queue / f"{last + 1:020d}-{os.getpid()}-{lane}")
+        ticket = Ticket(queue / f"{0 if resumed else last + 1:020d}-{os.getpid()}-{lane}")
         tmp = queue / f".tmp-{ticket.path.name}"
         f = tmp.open("w")
         try:
@@ -364,6 +405,15 @@ def take_ticket(queue: Path, *, quick: bool = False):
             yield ticket
         finally:
             ticket.path.unlink(missing_ok=True)
+
+
+def quick_waiting() -> bool:
+    """Whether a short check would get the SAM slot next if a build gave it up. A ticket without a group puts the line
+    in arrival order, where it might not."""
+    waiting = [path.name for path in SAM_QUEUE.glob("[0-9]*") if Ticket(path).waiting()]
+    return any(name.endswith("-quick") for name in waiting) and all(
+        name.endswith(("-quick", "-batch")) for name in waiting
+    )
 
 
 def tickets_ahead(ticket: Ticket) -> int:
@@ -385,11 +435,11 @@ def tickets_ahead(ticket: Ticket) -> int:
 
 
 @contextmanager
-def sam_slot(clip: Clip, command: str, log: Path | None = None, *, quick: bool = False):
+def sam_slot(clip: Clip, command: str, log: Path | None = None, *, quick: bool = False, resumed: bool = False):
     """Pass the yielded fd to the worker so it keeps the slot if we die."""
     SAM_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with SAM_LOCK.open("w") as lock:
-        with take_ticket(SAM_QUEUE, quick=quick) as ticket:
+        with take_ticket(SAM_QUEUE, quick=quick, resumed=resumed) as ticket:
             reported = float("-inf")
             while True:
                 ahead = tickets_ahead(ticket)
@@ -497,12 +547,25 @@ def track_masks(clip: Clip, art: Artifacts, video: Path, objects: list[dict], ou
         return
     log.write_text(f"{time.strftime('%X')} queued, waiting for the SAM slot\n")
     print(f"  tracking {missing} of {len(objects)} objects, progress in {log}", flush=True)
-    with sam_slot(clip, "build", log) as slot:
-        with log.open("a") as f:
-            f.write(f"{time.strftime('%X')} slot acquired, loading SAM for {missing} of {len(objects)} objects\n")
-        started = time.monotonic()
-        venv_step(clip, TRACK, video, spec, out, log, slot=slot)
-    seconds = round(time.monotonic() - started, 1)
+    seconds, turns, finished = 0.0, 0, False
+    with tempfile.TemporaryDirectory(dir=art.folder) as tmp:
+        spec["paused"] = str(Path(tmp) / "paused.pt")
+        # Another command can replace clip.mp4 while this one waits. Every turn must track the footage it started on.
+        pinned = Path(tmp) / video.name
+        pinned.hardlink_to(video)
+        while not finished:
+            with sam_slot(clip, "build", log, resumed=turns > 0) as slot:
+                with log.open("a") as f:
+                    f.write(
+                        f"{time.strftime('%X')} slot acquired, loading SAM for {missing} of {len(objects)} objects\n"
+                    )
+                started = time.monotonic()
+                finished = venv_step(clip, TRACK, pinned, spec, out, log, slot=slot)
+                seconds += time.monotonic() - started
+            turns += 1
+            if not finished:
+                print("  paused tracking for a short check, next in line to resume", flush=True)
+    seconds = round(seconds, 1)
     with log.open("a") as f:
         f.write(f"{time.strftime('%X')} finished tracking in {seconds}s\n")
     frames = int(next(s for s in probe(video)["streams"] if s["codec_type"] == "video")["nb_frames"])
@@ -615,6 +678,13 @@ def model_code(script: Path, entry: str) -> str:
     return hashlib.sha256(json.dumps(sorted(reached.items())).encode()).hexdigest()
 
 
+@cache
+def file_sha256(path: Path, size: int, mtime_ns: int) -> str:  # noqa: ARG001 the stat is only the cache's key
+    """The file's sha256, read once per process while its size and mtime stay the same."""
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def matte_missing() -> str | None:
     """Why this machine can't matte, or None when MatAnyone 2 is installed at its pinned commit and weights."""
     if not MATTE_PYTHON.exists():
@@ -626,9 +696,9 @@ def matte_missing() -> str | None:
         return f"{MATANYONE} is not at commit {MATANYONE_COMMIT[:7]}"
     if not MATTE_WEIGHTS.exists():
         return f"no weights at {MATTE_WEIGHTS}"
-    with MATTE_WEIGHTS.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != MATTE_WEIGHTS_SHA256:
-            return f"{MATTE_WEIGHTS} does not match sha256 {MATTE_WEIGHTS_SHA256[:8]}"
+    stat = MATTE_WEIGHTS.stat()
+    if file_sha256(MATTE_WEIGHTS, stat.st_size, stat.st_mtime_ns) != MATTE_WEIGHTS_SHA256:
+        return f"{MATTE_WEIGHTS} does not match sha256 {MATTE_WEIGHTS_SHA256[:8]}"
     return None
 
 
@@ -656,6 +726,24 @@ def detail_step(clip: Clip, art: Artifacts, source: Path, spec: dict, out: Path)
         f.write(f"{time.strftime('%X')} finished the detail pass in {time.monotonic() - started:.1f}s\n")
 
 
+def auto_shape(clip: Clip, art: Artifacts, spec: dict) -> dict:
+    """The clip's shape.json, {"shape", "share"}: the pass "auto" picks and the size it went by."""
+
+    def made() -> Path:
+        return art.make(
+            "shape.json",
+            [model_code(DETAIL, "choose_main"), art.ledger["masks.npz"], spec],
+            lambda out: venv_step(clip, DETAIL, art.folder / "masks.npz", spec, out, flags=("--choose",)),
+        )
+
+    try:
+        return json.loads(made().read_text())
+    except ValueError:
+        # It takes seconds to make, so an unreadable one is made again instead of failing every build until deleted.
+        (art.folder / "shape.json").unlink()
+        return json.loads(made().read_text())
+
+
 def shape_of(clip: Clip, art: Artifacts, render: dict) -> str:
     """How the mystery player is drawn: the track spec's "shape", "auto" resolved by his size, or "sam" without one
     mystery player."""
@@ -666,11 +754,7 @@ def shape_of(clip: Clip, art: Artifacts, render: dict) -> str:
         return "sam"
     if shape != "auto":
         return shape
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "shape.json"
-        spec = {"mystery": render["mystery"][0], "frames": render.get("frames")}
-        venv_step(clip, DETAIL, art.folder / "masks.npz", spec, out, flags=("--choose",))
-        chosen = json.loads(out.read_text())
+    chosen = auto_shape(clip, art, {"mystery": render["mystery"][0], "frames": render.get("frames")})
     print(f"  shape: {chosen['shape']}, by his median height, {chosen['share']:.0%} of the clip's")
     return chosen["shape"]
 
@@ -863,7 +947,7 @@ def verify(outputs: dict[str, Path], lengths: dict[str, float]) -> list[str]:
         tags = info["format"].get("tags", {})
         if len(video) != 1 or video[0]["height"] != HEIGHT:
             problems.append(f"{name}: expected one {HEIGHT}p video stream")
-        if abs(duration - lengths[name]) > 0.25:
+        if abs(duration - lengths[name]) > LENGTH_TOLERANCE:
             problems.append(f"{name}: duration {duration:.2f}s, expected {lengths[name]:.2f}s")
         if name != "clip.mp4" and audio:
             problems.append(f"{name}: clue variants must have no audio")
@@ -879,7 +963,12 @@ def normalized(clip: Clip) -> tuple[Artifacts, Path, Path]:
     folder = MEDIA / "clips" / clip.id
     folder.mkdir(parents=True, exist_ok=True)
     art = Artifacts(folder)
-    source = art.make("source.mp4", [clip.url, clip.start, clip.end], lambda out: fetch(clip, out))
+    window = [clip.url, clip.start, clip.end]
+    if art.current("source.mp4", window) and (problem := short_window(clip, folder / "source.mp4")):
+        # Every other recipe holds source.mp4's recipe, not its content, so a new fetch alone would leave them current.
+        print(f"  fetching again, the cached source.mp4 is short: {problem}")
+        art.clear()
+    source = art.make("source.mp4", window, lambda out: fetch(clip, out))
     video = art.make(
         "clip.mp4",
         ["clip", SCALE, ENCODE, art.ledger["source.mp4"]],

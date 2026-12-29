@@ -22,6 +22,7 @@ it hidden: the ball isn't the focus, and the player is. The full track still ste
 import json
 import sys
 from collections.abc import Callable, Iterator
+from math import isqrt
 from pathlib import Path
 from subprocess import PIPE, Popen
 from typing import Any, NamedTuple
@@ -340,21 +341,32 @@ def hide_ball(kinds: list[str], masks: np.ndarray, track: Track) -> None:
 
 
 def dilate(image: np.ndarray, radius: int) -> np.ndarray:
-    """The image's max over a disk of the radius around each pixel. Only the box around its nonzero pixels is worked."""
+    """The image's max over a disk of the radius around each pixel. Only the box around its nonzero pixels is worked.
+
+    The disk is a stack of horizontal runs, longest in the middle. From its top row to its middle, one running max
+    widens to each row's run in turn, so the work grows with the radius and not with the disk's area.
+    """
     out = image.copy()
-    ys, xs = np.nonzero(image)
+    ys, xs = np.flatnonzero(image.any(axis=1)), np.flatnonzero(image.any(axis=0))
     if radius <= 0 or not len(ys):
         return out
     h, w = image.shape
     y0, y1 = max(ys.min() - radius, 0), min(ys.max() + radius + 1, h)
     x0, x1 = max(xs.min() - radius, 0), min(xs.max() + radius + 1, w)
     region = out[y0:y1, x0:x1]
-    src = np.pad(image[y0:y1, x0:x1], radius)
-    for dy in range(-radius, radius + 1):
-        for dx in range(-radius, radius + 1):
-            if dy * dy + dx * dx <= radius * radius:
-                shifted = src[radius + dy : radius + dy + y1 - y0, radius + dx : radius + dx + x1 - x0]
-                np.maximum(region, shifted, out=region)
+    run = region.copy()
+    src = np.pad(run, ((0, 0), (radius, radius)))
+    reach = 0
+    for dy in range(radius, -1, -1):
+        half = isqrt(radius * radius - dy * dy)
+        for dx in range(reach + 1, half + 1):
+            for left in (radius - dx, radius + dx):
+                np.maximum(run, src[:, left : left + x1 - x0], out=run)
+        reach = half
+        below = region[dy:]
+        above = region[: len(below)]
+        np.maximum(below, run[: len(below)], out=below)
+        np.maximum(above, run[dy:], out=above)
     return out
 
 
@@ -362,7 +374,7 @@ def erode(mask: np.ndarray, radius: int) -> np.ndarray:
     """The mask shrunk by a disk of the radius. Past the frame's edge counts as inside, so a player the edge cuts
     keeps his core there."""
     out = np.zeros_like(mask)
-    ys, xs = np.nonzero(mask)
+    ys, xs = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
     if radius <= 0 or not len(ys):
         return mask.copy()
     h, w = mask.shape
