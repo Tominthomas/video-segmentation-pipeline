@@ -197,6 +197,19 @@ def recipe_key(recipe: list) -> str:
     return hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
 
 
+def lock_folder(folder: Path) -> int:
+    """Wait for the clip's folder and return the fd that holds its lock until closed. It is a flock on the folder
+    itself, so the kernel drops it however the command ends."""
+    held = os.open(folder, os.O_RDONLY)
+    reported = float("-inf")
+    while not try_flock(held):
+        if time.monotonic() - reported >= WAIT_REPORT:
+            print(f"  waiting for another command on {folder.name}", flush=True)
+            reported = time.monotonic()
+        time.sleep(0.1)
+    return held
+
+
 class Artifacts:
     """Rebuilds an output only when its recipe changed.
 
@@ -213,16 +226,8 @@ class Artifacts:
         self.held: int | None = None
 
     def lock(self) -> None:
-        """Wait for the clip's folder and load what the last command recorded. It is a flock on the folder itself, so
-        the kernel drops it however the command ends."""
-        held = os.open(self.folder, os.O_RDONLY)
-        reported = float("-inf")
-        while not try_flock(held):
-            if time.monotonic() - reported >= WAIT_REPORT:
-                print(f"  waiting for another command on {self.folder.name}", flush=True)
-                reported = time.monotonic()
-            time.sleep(0.1)
-        self.held = held
+        """Lock the clip's folder and load what the last command recorded."""
+        self.held = lock_folder(self.folder)
         self.ledger = json.loads(self.ledger_path.read_text()) if self.ledger_path.exists() else {}
 
     def unlock(self) -> None:
@@ -1139,18 +1144,18 @@ SCRATCH = (
 def clean(clips: list[Clip]) -> bool:
     """Delete each clip's SCRATCH. Its footage, masks, model passes and silhouette.mp4 stay."""
     for clip in clips:
-        art = Artifacts(MEDIA / "clips" / clip.id)
-        if art.folder.exists():
-            art.lock()
+        folder = MEDIA / "clips" / clip.id
+        held = lock_folder(folder) if folder.exists() else None
         freed = 0
-        for path in (art.folder / name for name in SCRATCH):
+        for path in (folder / name for name in SCRATCH):
             if path.is_dir():
                 freed += sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
                 shutil.rmtree(path)
             elif path.exists():
                 freed += path.stat().st_size
                 path.unlink()
-        art.unlock()
+        if held is not None:
+            os.close(held)
         print(f"{clip.id}: freed {freed / 1e6:.1f} MB")
     return True
 
