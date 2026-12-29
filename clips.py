@@ -264,6 +264,12 @@ class Artifacts:
             (folder / "objects" / masks.name).hardlink_to(masks)
         return Artifacts(folder)
 
+    def record(self) -> None:
+        """Write the ledger through a temp file, so a kill can't leave half of it."""
+        tmp = self.ledger_path.with_name(".tmp-build.json")
+        tmp.write_text(json.dumps(self.ledger, indent=2))
+        tmp.replace(self.ledger_path)
+
     def current(self, name: str, recipe: list) -> bool:
         return (self.folder / name).exists() and self.ledger.get(name) == recipe_key(recipe)
 
@@ -279,10 +285,10 @@ class Artifacts:
         # Forget the old recipe first, or a build killed between the swap and its record would pass the new file off as
         # the old recipe's.
         if self.ledger.pop(name, None):
-            self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
+            self.record()
         tmp.replace(target)
         self.ledger[name] = recipe_key(recipe)
-        self.ledger_path.write_text(json.dumps(self.ledger, indent=2))
+        self.record()
         print(f"  built {name}")
         return target
 
@@ -1044,53 +1050,59 @@ def normalized(clip: Clip) -> tuple[Artifacts, Path, Path]:
     return art, source, video
 
 
+def build_clip(clip: Clip) -> tuple[Artifacts, bool]:
+    """Make the clip's outputs, returning its artifacts with the folder still locked, and whether they verify."""
+    print(clip.id)
+    art, source, video = normalized(clip)
+    folder = art.folder
+    expected = window_seconds(clip, source)
+    outputs = {"clip.mp4": video}
+    trimmed = {}
+    if clip.track:
+        spec = clip.track
+        render = render_spec(clip, spec, expected)
+        if "frames" in render:
+            trimmed["silhouette.mp4"] = (render["frames"][1] - render["frames"][0]) / FPS
+        objects = track_objects(spec, folder, art.ledger["clip.mp4"])
+        (folder / "objects").mkdir(exist_ok=True)
+        masks = art.make(
+            "masks.npz",
+            mask_recipe(objects),
+            lambda out: track_masks(clip, art, outputs["clip.mp4"], objects, out),
+        )
+        remember_player(art, objects, render["mystery"])
+        render = prepare_shape(clip, art, source, render, objects)
+        shape_path = next((render[k] for k in ("matte", "detail") if k in render), None)
+        shaped = shape_inputs(art, shape_path)
+        check_masks(clip, art, render, objects, shaped)
+        motion = []
+        if render.get("motion_repairs"):
+            motion = [(ROOT / "motion.py").read_text(), CROPS.read_text(), art.ledger["clip.mp4"]]
+            print(f"  motion repair: frames {render['motion_repairs']}")
+        outputs["silhouette.mp4"] = art.make(
+            "silhouette.mp4",
+            [render, SILHOUETTE.read_text(), ENCODE, art.ledger["masks.npz"], *shaped, *motion],
+            lambda out: silhouette(clip, masks, render, out),
+        )
+    lengths = {name: trimmed.get(name, expected) for name in outputs}
+    art.make(
+        "contact.png",
+        [art.ledger[n] for n in outputs],
+        lambda out: contact_sheet({outputs[n]: lengths[n] for n in outputs}, out),
+    )
+    problems = verify(outputs, lengths)
+    for p in problems:
+        print(f"  FAIL {p}")
+    if not problems:
+        print(f"  ok: {', '.join(outputs)} verified, sheet at {folder / 'contact.png'}")
+    return art, not problems
+
+
 def build(clips: list[Clip]) -> bool:
     ok = True
     for clip in clips:
-        print(clip.id)
-        art, source, video = normalized(clip)
-        folder = art.folder
-        expected = window_seconds(clip, source)
-        outputs = {"clip.mp4": video}
-        trimmed = {}
-        if clip.track:
-            spec = clip.track
-            render = render_spec(clip, spec, expected)
-            if "frames" in render:
-                trimmed["silhouette.mp4"] = (render["frames"][1] - render["frames"][0]) / FPS
-            objects = track_objects(spec, folder, art.ledger["clip.mp4"])
-            (folder / "objects").mkdir(exist_ok=True)
-            masks = art.make(
-                "masks.npz",
-                mask_recipe(objects),
-                lambda out: track_masks(clip, art, outputs["clip.mp4"], objects, out),
-            )
-            remember_player(art, objects, render["mystery"])
-            render = prepare_shape(clip, art, source, render, objects)
-            shape_path = next((render[k] for k in ("matte", "detail") if k in render), None)
-            shaped = shape_inputs(art, shape_path)
-            check_masks(clip, art, render, objects, shaped)
-            motion = []
-            if render.get("motion_repairs"):
-                motion = [(ROOT / "motion.py").read_text(), CROPS.read_text(), art.ledger["clip.mp4"]]
-                print(f"  motion repair: frames {render['motion_repairs']}")
-            outputs["silhouette.mp4"] = art.make(
-                "silhouette.mp4",
-                [render, SILHOUETTE.read_text(), ENCODE, art.ledger["masks.npz"], *shaped, *motion],
-                lambda out: silhouette(clip, masks, render, out),
-            )
-        lengths = {name: trimmed.get(name, expected) for name in outputs}
-        art.make(
-            "contact.png",
-            [art.ledger[n] for n in outputs],
-            lambda out: contact_sheet({outputs[n]: lengths[n] for n in outputs}, out),
-        )
-        problems = verify(outputs, lengths)
-        for p in problems:
-            print(f"  FAIL {p}")
-        if not problems:
-            print(f"  ok: {', '.join(outputs)} verified, sheet at {folder / 'contact.png'}")
-        ok = ok and not problems
+        art, verified = build_clip(clip)
+        ok = ok and verified
         art.unlock()
     return ok
 
@@ -1110,7 +1122,7 @@ def approve(clips: list[Clip], approved: Path) -> bool:
             continue
         dest = approved / f"{clip.id}.mp4"
         # The check reads the copy, so a build that rewrites silhouette.mp4 mid-approve can't slip past it.
-        tmp = approved / f".tmp-{clip.id}.mp4"
+        tmp = approved / f".tmp-{os.getpid()}-{clip.id}.mp4"
         shutil.copyfile(render, tmp)
         try:
             problem = render_problem(probe(tmp), tmp.stat().st_size)
@@ -1173,7 +1185,7 @@ def remember_player(art: Artifacts, objects: list[dict], mystery: list[int]) -> 
         }
     if art.ledger.get("player") != player:
         art.ledger["player"] = player
-        art.ledger_path.write_text(json.dumps(art.ledger, indent=2))
+        art.record()
 
 
 def prior_cache(art: Artifacts, objects: list[dict], player: int) -> Path | None:
@@ -1300,14 +1312,13 @@ def review(clip: Clip, target: editor.Target | None = None) -> None:
     """Build the clip, then write review.html in its folder. The page shows source video, so it stays local."""
     if not clip.track:
         sys.exit(f"{clip.id} has no track to review")
-    if not build([clip]):
+    art, verified = build_clip(clip)
+    if not verified:
         sys.exit(1)
-    art, source, video = normalized(clip)
+    source, video = art.folder / "source.mp4", art.folder / "clip.mp4"
     spec = clip.track
     render = render_spec(clip, spec, window_seconds(clip, source))
     objects = track_objects(spec, art.folder, art.ledger["clip.mp4"])
-    if not art.current("masks.npz", mask_recipe(objects)):
-        sys.exit(f"{clip.id}: another command changed masks.npz since the build. Run review again")
     render = prepare_shape(clip, art, source, render, objects)
     flags = json.loads((art.folder / "qc.json").read_text())["flags"]
     venv_step(clip, REVIEW, video, {"render": render, "flags": flags}, art.folder)

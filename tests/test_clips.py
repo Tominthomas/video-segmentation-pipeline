@@ -359,12 +359,25 @@ class AutoShape(unittest.TestCase):
 
         def killed(tmp: Path, target: Path) -> None:
             swap(tmp, target)
-            raise KeyboardInterrupt
+            if target.name == "shape.json":
+                raise KeyboardInterrupt
 
         with mock.patch.object(Path, "replace", killed), self.assertRaises(KeyboardInterrupt):
             self.shape(mystery=[1])
         self.assertEqual(json.loads((self.folder / "shape.json").read_text())["shape"], "matte")
         self.assertEqual(self.shape(), "detail")
+
+    def test_a_build_killed_while_recording_leaves_a_readable_record(self):
+        self.shape()
+        recorded = (self.folder / "build.json").read_text()
+
+        def killed(path: Path, text: str) -> None:
+            path.write_bytes(text[: len(text) // 2].encode())
+            raise KeyboardInterrupt
+
+        with mock.patch.object(Path, "write_text", killed), self.assertRaises(KeyboardInterrupt):
+            clips.Artifacts(self.folder).record()
+        self.assertEqual((self.folder / "build.json").read_text(), recorded)
 
 
 class MatteWeights(unittest.TestCase):
